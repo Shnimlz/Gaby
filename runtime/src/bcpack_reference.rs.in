@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// C ABI for the user's local VIctory decoder. Its source and format tables are passed at build time.
+#[allow(dead_code)]
+#[path = "@GABRIELA_BCPACK_REFERENCE_SOURCE_DIR@/bcpack.rs"]
+mod bcpack;
+
+use std::{panic::{AssertUnwindSafe, catch_unwind}, slice, sync::OnceLock};
+
+static TABLES: OnceLock<Result<bcpack::Tables, bcpack::Error>> = OnceLock::new();
+
+// The caller owns the two live, non-overlapping staging buffers for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gabriela_reference_bcpack_decode(
+    mode: u8, source: *const u8, source_size: usize, destination: *mut u8, destination_size: usize,
+) -> bool {
+    if source.is_null() || destination.is_null() || source_size == 0 || destination_size == 0
+        || source_size > isize::MAX as usize || destination_size > isize::MAX as usize {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(tables) = TABLES.get_or_init(bcpack::Tables::builtin) else { return false };
+        // SAFETY: the DirectStorage shim supplies separately allocated staging buffers.
+        let input = unsafe { slice::from_raw_parts(source, source_size) };
+        let output = unsafe { slice::from_raw_parts_mut(destination, destination_size) };
+        bcpack::decode(mode, input, output, tables).is_ok()
+    })).unwrap_or(false)
+}
