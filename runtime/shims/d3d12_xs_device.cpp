@@ -1435,6 +1435,8 @@ struct PresentState {
     }
     HWND window = nullptr;
     std::unique_ptr<rt::d3d12::XboxPresentation> xbox;
+    std::mutex pacing_mutex;
+    ULONGLONG next_present_ms = 0;
     bool tried = false;  // creation is attempted once; a null xbox means this device cannot present
 };
 
@@ -1486,6 +1488,23 @@ std::uint64_t queue_present_x(ChildProxy* self, std::uint64_t plane_count, std::
                               std::uint64_t params) {
     PresentState* state = self->device ? present_state_for(self->device) : nullptr;
     if (!state || !state->xbox) return hr_to_u64(S_OK);  // a title still runs with nothing presented
+    static const DWORD min_present_ms = []() -> DWORD {
+        char text[8]{};
+        size_t size = 0;
+        if (getenv_s(&size, text, "GABRIELA_PRESENT_MAX_FPS") != 0 || size <= 1 || text[0] < '0' ||
+            text[0] > '9') return 0;
+        char* end = nullptr;
+        const auto fps = std::strtoul(text, &end, 10);
+        if (*end || fps == 0 || fps > 240) return 0;
+        std::fprintf(stderr, "[rt] d3d12_xs: PresentX capped at %lu fps\n", fps);
+        return static_cast<DWORD>((1000 + fps - 1) / fps);
+    }();
+    if (min_present_ms) {
+        std::lock_guard lock(state->pacing_mutex);
+        for (auto now = GetTickCount64(); now < state->next_present_ms; now = GetTickCount64())
+            Sleep(static_cast<DWORD>(state->next_present_ms - now));
+        state->next_present_ms = GetTickCount64() + min_present_ms;
+    }
     MSG msg{};
     while (PeekMessageW(&msg, state->window, 0, 0, PM_REMOVE)) {
         TranslateMessage(&msg);
@@ -1499,7 +1518,6 @@ std::uint64_t queue_present_x(ChildProxy* self, std::uint64_t plane_count, std::
     static std::atomic<std::uint64_t> present_count{0};
     static std::atomic<std::uint64_t> present_sum_ms{0};
     static std::atomic<HRESULT> last_result{S_OK};
-    static const ULONGLONG present_start = GetTickCount64();
     const ULONGLONG present_ms = GetTickCount64() - present_begin;
     present_sum_ms.fetch_add(present_ms, std::memory_order_relaxed);
     const std::uint64_t n = present_count.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1507,7 +1525,7 @@ std::uint64_t queue_present_x(ChildProxy* self, std::uint64_t plane_count, std::
     if (n <= 5 || (n % 60) == 0 || hr != previous) {
         std::fprintf(stderr, "[rt] d3d12_xs: PresentX #%llu planes=%llu hr=0x%08lx elapsed_ms=%llu shown=%llu window=%d\n",
                      static_cast<unsigned long long>(n), static_cast<unsigned long long>(plane_count),
-                     static_cast<unsigned long>(hr), static_cast<unsigned long long>(GetTickCount64() - present_start),
+                     static_cast<unsigned long>(hr), rt::d3d12_trace::elapsed_ms(),
                      static_cast<unsigned long long>(state->xbox->presenter().presented()), IsWindow(state->window));
     }
     if (n % 60 == 0)
@@ -2092,6 +2110,7 @@ constexpr ListTailName kListTailNames[] = {
     {83, "CopyTextureRegionX"},         {84, "tail method, older slot 84"}, {85, "tail method, older slot 85"},
     {88, "tail method, older slot 88"}, {89, "tail method, older slot 89"}, {90, "tail method, older slot 90"},
     {93, "tail method, older slot 93"}, {94, "tail method, older slot 94"},
+    {127, "DispatchMesh"},
 };
 constexpr unsigned kListTailShift = 2;
 static_assert(kConsoleLayoutOlder == ChildProxy::kQueueLayoutOlder &&
@@ -2212,7 +2231,17 @@ std::uint64_t WINAPI list_slot(ListProxy* self, std::uint64_t a1, std::uint64_t 
         return hr_to_u64(proxy_query_interface(self->device, reinterpret_cast<const IID*>(a1),
                                                reinterpret_cast<void**>(a2)));
     } else {
-        note_list_slot(Slot, a1, a2, a3, a4, self->device->console_layout.load(std::memory_order_relaxed));
+        const auto layout = self->device->console_layout.load(std::memory_order_relaxed);
+        note_list_slot(Slot, a1, a2, a3, a4, layout);
+        if constexpr (Slot == 127 || Slot == 127 + kListTailShift) {
+            if (Slot == (layout == kConsoleLayoutNewer ? 127 + kListTailShift : 127)) {
+                ID3D12GraphicsCommandList6* mesh_list = nullptr;
+                if (FAILED(self->real->QueryInterface(IID_PPV_ARGS(&mesh_list)))) return hr_to_u64(E_NOTIMPL);
+                mesh_list->DispatchMesh(static_cast<UINT>(a1), static_cast<UINT>(a2), static_cast<UINT>(a3));
+                mesh_list->Release();
+                return 0;
+            }
+        }
 #ifdef GABRIELA_VULKAN_DEVICE
         if constexpr (Slot == 62) {
             rt::d3d12::record_copy_memory(self->real, upload_translate(self->device, a1),
@@ -3966,9 +3995,14 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
         proxy_create_sampler_x(self, reinterpret_cast<const D3D12_SAMPLER_DESC*>(a1), a2);
         return 0;
     } else if constexpr (Slot == 67) {
-        return hr_to_u64(proxy_create_compute_pipeline_from_native_code(
+        const HRESULT hr = proxy_create_compute_pipeline_from_native_code(
             self, reinterpret_cast<const void*>(a1), reinterpret_cast<const IID*>(a2),
-            reinterpret_cast<void**>(a3)));
+            reinterpret_cast<void**>(a3));
+        if (FAILED(hr) && rt::d3d12_trace::mesh_enabled())
+            std::fprintf(stderr, "[rt] compute trace: elapsed_ms=%llu slot=67 hr=0x%08lx xbox_caller=%p tid=%lu desc=%p\n",
+                         rt::d3d12_trace::elapsed_ms(), static_cast<unsigned long>(hr), _ReturnAddress(),
+                         GetCurrentThreadId(), reinterpret_cast<const void*>(a1));
+        return hr_to_u64(hr);
     } else if constexpr (Slot == 133) {
         const HRESULT hr5 = proxy_create_placed_resource_x(
             self, reinterpret_cast<void*>(a1), reinterpret_cast<const D3D12_RESOURCE_DESC*>(a2),

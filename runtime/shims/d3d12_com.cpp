@@ -229,8 +229,8 @@ public:
         stop_recording();
         const HRESULT hr = invalid_ ? E_INVALIDARG : S_OK;
         if (traced_indirect_mesh_)
-            std::fprintf(stderr, "[rt] mesh trace: Close list=%p hr=0x%08lx\n",
-                         static_cast<void*>(this), static_cast<unsigned long>(hr));
+            std::fprintf(stderr, "[rt] mesh trace: elapsed_ms=%llu Close list=%p hr=0x%08lx\n",
+                         d3d12_trace::elapsed_ms(), static_cast<void*>(this), static_cast<unsigned long>(hr));
         return d3d12_trace::result(method, hr);
     }
 
@@ -298,7 +298,8 @@ public:
     void STDMETHODCALLTYPE SetPipelineState(ID3D12PipelineState* state) override {
         d3d12_trace::record("ID3D12GraphicsCommandList::SetPipelineState");
         if (!state && d3d12_trace::mesh_enabled())
-            std::fprintf(stderr, "[rt] mesh trace: SetPipelineState(null) list=%p\n", static_cast<void*>(this));
+            std::fprintf(stderr, "[rt] mesh trace: elapsed_ms=%llu SetPipelineState(null) list=%p\n",
+                         d3d12_trace::elapsed_ms(), static_cast<void*>(this));
         if (list_.closed()) return;
         if (defer([=](GraphicsCommandList& l) { l.set_pipeline(state); })) return hold(state);
         set_pipeline(state);
@@ -513,8 +514,9 @@ public:
     void STDMETHODCALLTYPE DispatchMesh(UINT x, UINT y, UINT z) override {
         d3d12_trace::record("ID3D12GraphicsCommandList6::DispatchMesh");
         if (d3d12_trace::mesh_enabled())
-            std::fprintf(stderr, "[rt] mesh trace: direct list=%p pipeline=%llu groups=%u,%u,%u\n",
-                         static_cast<void*>(this), static_cast<unsigned long long>(graphics_pipeline_), x, y, z);
+            std::fprintf(stderr, "[rt] mesh trace: elapsed_ms=%llu direct list=%p pipeline=%llu groups=%u,%u,%u\n",
+                         d3d12_trace::elapsed_ms(), static_cast<void*>(this),
+                         static_cast<unsigned long long>(graphics_pipeline_), x, y, z);
         if (x > 65535 || y > 65535 || z > 65535 || std::uint64_t(x) * y * z > (1u << 22)) return check(false);
         if (!graphics_pipeline_ || !graphics_.layout) return check(false);
         note_direct_heap_indexing(graphics_.layout);
@@ -869,9 +871,12 @@ public:
                                 d3d12_trace::mesh_enabled();
         traced_indirect_mesh_ |= trace_mesh;
         if (sig->mesh_as_dispatch() && trace_mesh)
-            std::fprintf(stderr, "[rt] mesh trace: indirect mapped to compute list=%p pipeline=%llu max=%u stride=%u count_buffer=%u\n",
-                         static_cast<void*>(this), static_cast<unsigned long long>(graphics_pipeline_),
-                         max_command_count, stride, unsigned(count_buffer != nullptr));
+            std::fprintf(stderr,
+                         "[rt] mesh trace: elapsed_ms=%llu indirect mapped to compute list=%p pipeline=%llu max=%u "
+                         "stride=%u count_buffer=%u\n",
+                         d3d12_trace::elapsed_ms(), static_cast<void*>(this),
+                         static_cast<unsigned long long>(graphics_pipeline_), max_command_count, stride,
+                         unsigned(count_buffer != nullptr));
         const auto arg_desc = argument_buffer->GetDesc();
         if (arg_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || argument_buffer_offset % 4 != 0)
             return check(false);
@@ -887,9 +892,10 @@ public:
             // Not replayed yet (#3777 replays it as vkCmdDrawMeshTasksIndirectEXT): nothing is recorded, and the
             // first such call says so. The list stays valid.
             if (trace_mesh)
-                std::fprintf(stderr, "[rt] mesh trace: indirect skipped list=%p pipeline=%llu max=%u stride=%u\n",
-                             static_cast<void*>(this), static_cast<unsigned long long>(graphics_pipeline_),
-                             max_command_count, stride);
+                std::fprintf(stderr,
+                             "[rt] mesh trace: elapsed_ms=%llu indirect skipped list=%p pipeline=%llu max=%u stride=%u\n",
+                             d3d12_trace::elapsed_ms(), static_cast<void*>(this),
+                             static_cast<unsigned long long>(graphics_pipeline_), max_command_count, stride);
             static std::atomic<bool> logged{false};
             if (!logged.exchange(true, std::memory_order_relaxed))
                 std::fprintf(stderr, "[rt] d3d12: ExecuteIndirect with a DISPATCH_MESH signature is not replayed yet; "
@@ -919,8 +925,9 @@ public:
         if (kind == gabriela::IndirectKind::dispatch && max_command_count) {  // the pipeline and root arguments a Dispatch would record
             if (!compute_pipeline_ || !compute_.layout) {
                 if (trace_mesh)
-                    std::fprintf(stderr, "[rt] mesh trace: recording failed list=%p missing compute state\n",
-                                 static_cast<void*>(this));
+                    std::fprintf(stderr,
+                                 "[rt] mesh trace: elapsed_ms=%llu recording failed list=%p missing compute state\n",
+                                 d3d12_trace::elapsed_ms(), static_cast<void*>(this));
                 return check(false);
             }
             cmd.pipeline = compute_pipeline_;
@@ -1787,8 +1794,10 @@ public:
             // A list whose recording failed (Close returned E_INVALIDARG) must not replay its earlier commands.
             if (list->invalid()) {
                 if (d3d12_trace::mesh_enabled()) {
-                    std::fprintf(stderr, "[rt] mesh trace: submission refused list=%p batch_size=%u invalid_index=%u\n",
-                                 static_cast<const void*>(list), count, i);
+                    const unsigned long long ms = d3d12_trace::elapsed_ms();
+                    std::fprintf(stderr,
+                                 "[rt] mesh trace: elapsed_ms=%llu submission refused list=%p batch_size=%u invalid_index=%u\n",
+                                 ms, static_cast<const void*>(list), count, i);
                     for (UINT j = 0; j < count; ++j) {
                         const auto* member = GraphicsCommandList::from(lists[j]);
                         const char* type = "unknown";
@@ -1801,8 +1810,8 @@ public:
                             default: break;
                             }
                         }
-                        std::fprintf(stderr, "[rt] mesh trace: batch member index=%u list=%p type=%s\n",
-                                     j, static_cast<const void*>(member), type);
+                        std::fprintf(stderr, "[rt] mesh trace: elapsed_ms=%llu batch member index=%u list=%p type=%s\n",
+                                     ms, j, static_cast<const void*>(member), type);
                     }
                 }
                 std::fprintf(stderr, "[rt] d3d12: ExecuteCommandLists: list %u is invalid; refusing batch\n", i);

@@ -1269,9 +1269,29 @@ private:
     HRESULT inflate_request(const Entry& e, bool memory, std::vector<uint8_t> source) {
         const DSTORAGE_REQUEST& r = e.request;
         const bool needs_read = source.empty() && r.SourceSize != 0;
+        if (e.trace_seq)
+            std::fprintf(stderr,
+                         "[rt] dstorage trace: inflate q=%p seq=%llu tid=%lu tick_ms=%llu data=%p size=%zu "
+                         "capacity=%zu src=%u dst=%u needs_read=%u\n",
+                         static_cast<void*>(this), static_cast<unsigned long long>(e.trace_seq), GetCurrentThreadId(),
+                         GetTickCount64(), static_cast<void*>(source.data()), source.size(), source.capacity(),
+                         r.SourceSize, r.DestinationSize, unsigned(needs_read));
         std::vector<uint8_t> result;
         try {
-            if (needs_read) source.resize(r.SourceSize);
+            if (needs_read) {
+                if (e.trace_seq) {
+                    source.reserve(r.SourceSize);
+                    const auto address = reinterpret_cast<std::uint64_t>(source.data());
+                    const auto high = address >> 47;
+                    std::fprintf(stderr,
+                                 "[rt] dstorage trace: inflate reserved q=%p seq=%llu tid=%lu tick_ms=%llu "
+                                 "data=%p capacity=%zu canonical48=%u\n",
+                                 static_cast<void*>(this), static_cast<unsigned long long>(e.trace_seq),
+                                 GetCurrentThreadId(), GetTickCount64(), static_cast<void*>(source.data()),
+                                 source.capacity(), unsigned(high == 0 || high == 0x1ffff));
+                }
+                source.resize(r.SourceSize);
+            }
             result.reserve(r.DestinationSize);
         } catch (const std::bad_alloc&) {
             return E_OUTOFMEMORY;

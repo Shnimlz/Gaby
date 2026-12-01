@@ -2283,6 +2283,29 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
             }
         }
     }
+    {
+        static std::atomic<std::uint64_t> diag_draw_n{0};
+        const std::uint64_t dn = diag_draw_n.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (dn <= 20 || (dn >= 500 && dn < 520)) {
+            const bool has_rt0 = !p.colors.empty() && p.colors[0].id != 0;
+            const ResourceId rt0 = has_rt0 ? p.colors[0].id : 0;
+            const std::uint32_t rt_w = has_rt0 ? p.colors[0].binding.width : 0;
+            const std::uint32_t rt_h = has_rt0 ? p.colors[0].binding.height : 0;
+            const VkFormat rt_fmt = has_rt0 ? p.colors[0].binding.format : VK_FORMAT_UNDEFINED;
+            const VkFormat rt_view_fmt = !p.colors.empty() ? pipeline->color_formats[0] : VK_FORMAT_UNDEFINED;
+            const int rt_presentable = has_rt0 && p.colors[0].binding.presentable ? 1 : 0;
+            const std::uint32_t dsv_w = p.depth.id ? p.depth.binding.width : 0;
+            const std::uint32_t dsv_h = p.depth.id ? p.depth.binding.height : 0;
+            const VkFormat dsv_fmt = p.depth.id ? p.depth.binding.format : VK_FORMAT_UNDEFINED;
+            std::fprintf(stderr,
+                         "[rt] diag: draw #%llu idx=%d mesh=%d count=%u inst=%u rt0=%llu(%ux%u vkfmt=%d viewfmt=%d "
+                         "backbuffer=%d) dsv=%llu(%ux%u vkfmt=%d) area=%ux%u\n",
+                         static_cast<unsigned long long>(dn), draw.indexed ? 1 : 0, draw.mesh ? 1 : 0, draw.count,
+                         draw.instances, static_cast<unsigned long long>(rt0), rt_w, rt_h, int(rt_fmt),
+                         int(rt_view_fmt), rt_presentable, static_cast<unsigned long long>(p.depth.id), dsv_w, dsv_h,
+                         int(dsv_fmt), p.area.width, p.area.height);
+        }
+    }
     if (draw.indexed && draw.count > 100) {
         static std::atomic<int> diag_ui_draw{0};
         const int n = diag_ui_draw.fetch_add(1, std::memory_order_relaxed);

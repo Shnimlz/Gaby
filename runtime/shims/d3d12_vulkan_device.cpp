@@ -215,7 +215,10 @@ public:
 
     std::uint8_t* shadow() const { return shadow_; }
     std::size_t size() const { return size_; }
-    bool contains(std::uintptr_t address) const { return address >= first_ && address < last_; }
+    bool contains(std::uintptr_t address) const {
+        const std::uintptr_t page = address & ~(kPage - 1);
+        return page >= begin_ && page < end_ && end_ - page >= kPage;
+    }
     std::uint64_t faults() const { return faults_.load(std::memory_order_relaxed); }
 
     // Brings the shadow up to date with the pages. Returns the bytes copied from them.
@@ -265,7 +268,12 @@ public:
                     const bool unwatched = state_[i] & (kAliased | kPinned);
                     std::size_t j = i + 1;
                     while (j < i1 && bool(state_[j] & (kAliased | kPinned)) == unwatched) ++j;
-                    if (!unwatched && watch_) protect(i, j, region.Protect);
+                    if (!unwatched && watch_) {
+                        // A partial page can contain allocator metadata or an unrelated live allocation.
+                        const std::size_t from = std::max(i, std::size_t(begin_ != first_));
+                        const std::size_t to = std::min(j, state_.size() - std::size_t(end_ != last_));
+                        if (from < to) protect(from, to, region.Protect);
+                    }
                     for (std::size_t k = i; k < j; ++k) state_[k] &= ~kZero;
                     add_job(i, j, streaming);
                     i = j;
@@ -4492,9 +4500,11 @@ public:
                     return gabriela::sha256_hex({static_cast<const std::uint8_t*>(code.pShaderBytecode),
                                                code.BytecodeLength});
                 };
-                std::fprintf(stderr, "[rt] mesh trace: PSO rejected hr=0x%08lx xbox_caller=%p tid=%lu as=%s ms=%s\n",
-                             static_cast<unsigned long>(E_NOTIMPL), d3d12_trace::xbox_pipeline_caller,
-                             GetCurrentThreadId(), hash(*as).c_str(), mesh ? hash(*ms).c_str() : "-");
+                std::fprintf(stderr,
+                             "[rt] mesh trace: elapsed_ms=%llu PSO rejected hr=0x%08lx xbox_caller=%p tid=%lu as=%s ms=%s\n",
+                             d3d12_trace::elapsed_ms(), static_cast<unsigned long>(E_NOTIMPL),
+                             d3d12_trace::xbox_pipeline_caller, GetCurrentThreadId(), hash(*as).c_str(),
+                             mesh ? hash(*ms).c_str() : "-");
             }
             return E_NOTIMPL;
         }

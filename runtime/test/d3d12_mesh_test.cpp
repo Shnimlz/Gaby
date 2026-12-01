@@ -17,6 +17,7 @@
 // The shaders are GLSL written to the translator's contract (test/glsl/ms_draw.mesh, ps_draw.frag, vs_fullscreen.vert).
 // No game data. Set GABRIELA_VK_VALIDATION=1 to run under VK_LAYER_KHRONOS_validation.
 #include "vk_test_device.h"
+#include "shader_fixture_path.h"
 #include "d3d12_test_shaders.h"
 #include "../shims/d3d12_com.h"
 #include "../shims/d3d12_xs_device.h"
@@ -115,6 +116,9 @@ int main(int argc, char** argv) {
     const auto vs_program = fssm_program({0x56530002, 0xbf810000});
     const auto ms_container = shader_container(ms_program), ps_container = shader_container(ps_program);
     const auto vs_container = shader_container(vs_program);
+    auto args_program = fssm_program({0x1100u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u});
+    for (UINT i = 0; i < 12; ++i) put32(args_program, 0xbf810000 + i);
+    const auto args_container = shader_container(args_program);
     const auto library = std::filesystem::temp_directory_path() /
                          (mesh_compute ? "gabriela_mesh_compute_test" : "gabriela_mesh_test");
     std::filesystem::create_directories(library);
@@ -123,6 +127,9 @@ int main(int argc, char** argv) {
     std::filesystem::copy_file(GABRIELA_TEST_PS_SPV, library / "ps_draw.spv", std::filesystem::copy_options::overwrite_existing);
     std::filesystem::copy_file(GABRIELA_TEST_VS_FULLSCREEN_SPV, library / "vs_fullscreen.spv",
                                std::filesystem::copy_options::overwrite_existing);
+    if (marker)
+        std::filesystem::copy_file(vktest::shader_fixture_path(GABRIELA_TEST_INDIRECT_COUNT_SPV),
+                                   library / "mesh_args.spv", std::filesystem::copy_options::overwrite_existing);
     {
         std::ofstream index(library / "index.json", std::ios::binary);
         index << "{\"ms_draw\": {\"stage\": \"ms\", \"fssm_sha256\": \"" << gabriela::sha256_hex(ms_program)
@@ -139,7 +146,12 @@ int main(int argc, char** argv) {
                  " \"vs_fullscreen\": {\"stage\": \"vs\", \"fssm_sha256\": \"" << gabriela::sha256_hex(vs_program)
               << "\", \"bindings\": [], \"push_constant_bytes\": 144, \"input_signature\": []},\n"
                  " \"ps_draw\": {\"stage\": \"ps\", \"fssm_sha256\": \"" << gabriela::sha256_hex(ps_program)
-              << "\", \"bindings\": [], \"push_constant_bytes\": 144, \"outputs\": [0]}}";
+              << "\", \"bindings\": [], \"push_constant_bytes\": 144, \"outputs\": [0]}";
+        if (marker)
+            index << ",\"mesh_args\":{\"stage\":\"cs\",\"fssm_sha256\":\"" << gabriela::sha256_hex(args_program)
+                  << "\",\"bindings\":[],\"push_constant_bytes\":144,\"local_size\":[1,1,1],"
+                     "\"uses_code_base\":false,\"wave64\":false}";
+        index << "}";
     }
 
     const auto device_info = [&](bool mesh) {
@@ -156,11 +168,11 @@ int main(int argc, char** argv) {
         info.pipeline_statistics_query = d.pipeline_statistics_query;
         return info;
     };
-    const auto make_device = [&](bool mesh, Ref<ID3D12Device>& device) {
+    const auto make_device = [&](bool mesh, Ref<ID3D12Device>& device, bool console_lists = false) {
         ID3D12Device* inner = nullptr;
         if (FAILED(rt::d3d12::create_vulkan_device(device_info(mesh), IID_PPV_ARGS(&inner)))) return false;
         if (FAILED(rt::d3d12_xs::create_device_proxy(inner, __uuidof(ID3D12Device),
-                                                     reinterpret_cast<void**>(&device.p))))
+                                                     reinterpret_cast<void**>(&device.p), console_lists)))
             return false;
         rt::d3d12::set_device_outer(inner, device.p);
         return true;
@@ -182,6 +194,30 @@ int main(int argc, char** argv) {
     const D3D12_SHADER_BYTECODE ms{ms_container.data(), ms_container.size()};
     const D3D12_SHADER_BYTECODE ps{ps_container.data(), ps_container.size()};
     const D3D12_SHADER_BYTECODE vs{vs_container.data(), vs_container.size()};
+
+    if (marker) {
+        Ref<ID3D12Device> device;
+        Ref<ID3D12CommandAllocator> allocator;
+        Ref<ID3D12GraphicsCommandList> list;
+        Ref<ID3D12CommandQueue> queue;
+        Ref<ID3D12Fence> fence;
+        EXPECT(make_device(false, device, true));
+        EXPECT(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator.p))));
+        EXPECT(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.p, nullptr,
+                                                   IID_PPV_ARGS(&list.p))));
+        using XboxDispatchMesh = void(WINAPI*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT);
+        reinterpret_cast<XboxDispatchMesh>(slot(list.p, 127))(list.p, 65536, 1, 1);
+        EXPECT(list->Close() == E_INVALIDARG);
+        const D3D12_COMMAND_QUEUE_DESC queue_desc{};
+        EXPECT(SUCCEEDED(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue.p))));
+        EXPECT(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence.p))));
+        using XboxSignal = HRESULT(WINAPI*)(ID3D12CommandQueue*, ID3D12Fence*, UINT64);
+        EXPECT(SUCCEEDED(reinterpret_cast<XboxSignal>(slot(queue.p, 16))(queue.p, fence.p, 1)));
+        EXPECT(SUCCEEDED(fence->SetEventOnCompletion(1, nullptr)));
+        EXPECT(SUCCEEDED(list->Reset(allocator.p, nullptr)));
+        reinterpret_cast<XboxDispatchMesh>(slot(list.p, 129))(list.p, 65536, 1, 1);
+        EXPECT(list->Close() == E_INVALIDARG);
+    }
 
     // Without the extension: no tier, and a mesh PSO is refused as not implemented.
     if (!mesh_compute) {
@@ -301,12 +337,14 @@ int main(int argc, char** argv) {
         const D3D12_HEAP_PROPERTIES default_heap{D3D12_HEAP_TYPE_DEFAULT};
         const D3D12_HEAP_PROPERTIES upload_heap{D3D12_HEAP_TYPE_UPLOAD};
         const D3D12_HEAP_PROPERTIES readback_heap{D3D12_HEAP_TYPE_READBACK};
-        Ref<ID3D12Resource> upload, readback, target, gpu_count;
+        Ref<ID3D12Resource> upload, readback, target, gpu_count, gpu_args;
+        Ref<ID3D12RootSignature> args_root;
+        Ref<ID3D12PipelineState> args_pso;
         const auto upload_desc = buffer_desc(4096);
         EXPECT(SUCCEEDED(device->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &upload_desc,
                                                          D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                                          IID_PPV_ARGS(&upload.p))));
-        const auto readback_desc = buffer_desc(size * 256);
+        const auto readback_desc = buffer_desc(size * 256 + 3 * sizeof(UINT));
         EXPECT(SUCCEEDED(device->CreateCommittedResource(&readback_heap, D3D12_HEAP_FLAG_NONE, &readback_desc,
                                                          D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                                          IID_PPV_ARGS(&readback.p))));
@@ -328,8 +366,26 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 3; ++i) std::memcpy(up + 256 * i, tints[i], sizeof(tints[i]));
         constexpr UINT64 args_offset = 768;
         const UINT mesh_args_and_count[] = {1, 1, 1, 0};
+        std::memcpy(up + args_offset, mesh_args_and_count, sizeof(mesh_args_and_count));
         if (marker) {
-            std::memcpy(up + args_offset, mesh_args_and_count, sizeof(mesh_args_and_count));
+            const UINT seed[] = {0, 0, 1};
+            std::memcpy(up + args_offset + sizeof(mesh_args_and_count), seed, sizeof(seed));
+            const auto args_desc = buffer_desc(sizeof(seed), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            EXPECT(SUCCEEDED(device->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &args_desc,
+                                                             D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                             IID_PPV_ARGS(&gpu_args.p))));
+            D3D12_ROOT_PARAMETER param{};
+            param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+            param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            D3D12_VERSIONED_ROOT_SIGNATURE_DESC producer_root{};
+            producer_root.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+            producer_root.Desc_1_0 = {1, &param, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+            const auto blob = serialize_root_signature(producer_root);
+            EXPECT(SUCCEEDED(device->CreateRootSignature(0, blob.data(), blob.size(), IID_PPV_ARGS(&args_root.p))));
+            D3D12_COMPUTE_PIPELINE_STATE_DESC producer{};
+            producer.pRootSignature = args_root.p;
+            producer.CS = {args_container.data(), args_container.size()};
+            EXPECT(SUCCEEDED(device->CreateComputePipelineState(&producer, IID_PPV_ARGS(&args_pso.p))));
             const auto count_desc = buffer_desc(sizeof(UINT));
             EXPECT(SUCCEEDED(device->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &count_desc,
                                                              D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
@@ -401,6 +457,22 @@ int main(int argc, char** argv) {
         src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         if (marker) {
+            list->CopyBufferRegion(gpu_args.p, 0, upload.p, args_offset + sizeof(mesh_args_and_count),
+                                   3 * sizeof(UINT));
+            const auto to_uav = transition(gpu_args.p, D3D12_RESOURCE_STATE_COPY_DEST,
+                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list->ResourceBarrier(1, &to_uav);
+            list->SetComputeRootSignature(args_root.p);
+            list->SetPipelineState(args_pso.p);
+            list->SetComputeRootUnorderedAccessView(0, gpu_args->GetGPUVirtualAddress());
+            list->Dispatch(1, 1, 1);
+            const auto to_readback = transition(gpu_args.p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list->ResourceBarrier(1, &to_readback);
+            list->CopyBufferRegion(readback.p, size * 256, gpu_args.p, 0, 3 * sizeof(UINT));
+            const auto args_ready = transition(gpu_args.p, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                               D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+            list->ResourceBarrier(1, &args_ready);
             list->CopyBufferRegion(gpu_count.p, 0, upload.p, args_offset + 3 * sizeof(UINT), sizeof(UINT));
             const auto ready = transition(gpu_count.p, D3D12_RESOURCE_STATE_COPY_DEST,
                                           D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
@@ -414,6 +486,13 @@ int main(int argc, char** argv) {
         void* mapped = nullptr;
         EXPECT(SUCCEEDED(readback->Map(0, nullptr, &mapped)));
         std::memcpy(pixels.data(), mapped, pixels.size());
+
+        if (marker) {
+            std::array<UINT, 3> generated{};
+            std::memcpy(generated.data(), static_cast<const std::uint8_t*>(mapped) + size * 256,
+                        sizeof(generated));
+            EXPECT((generated == std::array<UINT, 3>{1, 1, 1}));
+        }
 
         // The wrong kind of draw for the pipeline fails at execution: a vertex draw with the mesh PSO, then
         // DispatchMesh with the VS PSO.
@@ -443,8 +522,8 @@ int main(int argc, char** argv) {
         list6->DispatchMesh(4096, 1025, 1);
         EXPECT(list->Close() == E_INVALIDARG);
         // A DISPATCH_MESH command signature (D3D12_DISPATCH_MESH_ARGUMENTS, 12 bytes) is created; a stride below its
-        // 12 bytes is refused as the PC runtime refuses it. ExecuteIndirect with it records nothing yet (#3777 replays
-        // it), so the list still closes.
+        // 12 bytes is refused. Native mesh currently records nothing. The compute fallback instead rejects
+        // the list when it tries to use the graphics mesh pipeline as an ordinary compute pipeline.
         if (!mesh_compute || marker) {
             const D3D12_INDIRECT_ARGUMENT_DESC mesh_arg{D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH};
             const D3D12_COMMAND_SIGNATURE_DESC mesh_sig{12, 1, &mesh_arg, 0};
@@ -454,7 +533,7 @@ int main(int argc, char** argv) {
             EXPECT(device->CreateCommandSignature(&short_sig, nullptr, IID_PPV_ARGS(&short_one.p)) == E_INVALIDARG);
             EXPECT(SUCCEEDED(list->Reset(allocator.p, mesh_pso.p)));
             list->SetGraphicsRootSignature(root.p);
-            list->ExecuteIndirect(sig.p, 1, upload.p, 0, nullptr, 0);
+            list->ExecuteIndirect(sig.p, 1, upload.p, args_offset, nullptr, 0);
             // The RDNA1 path maps the signature to compute, which requires a compute PSO.
             EXPECT(list->Close() == (mesh_compute ? E_INVALIDARG : S_OK));
             if (mesh_compute) {
@@ -466,8 +545,14 @@ int main(int argc, char** argv) {
                 EXPECT(list->Close() == S_OK);
                 EXPECT(SUCCEEDED(list->Reset(allocator.p, mesh_pso.p)));
                 list->SetGraphicsRootSignature(root.p);
-                list->ExecuteIndirect(sig.p, 1, upload.p, args_offset, gpu_count.p, 0);
+                list->ExecuteIndirect(sig.p, 1, gpu_args.p, 0, nullptr, 0);
                 EXPECT(list->Close() == E_INVALIDARG);
+                EXPECT(SUCCEEDED(list->Reset(allocator.p, mesh_pso.p)));
+                list->SetGraphicsRootSignature(root.p);
+                list->ExecuteIndirect(sig.p, 1, gpu_args.p, 0, gpu_count.p, 0);
+                EXPECT(list->Close() == E_INVALIDARG);
+                std::puts("Mesh marker C: compute produced (1,1,1); indirect mesh Close rejected with no count "
+                          "and with a GPU count of zero");
                 Ref<ID3D12GraphicsCommandList> valid;
                 EXPECT(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.p, nullptr,
                                                            IID_PPV_ARGS(&valid.p))));
@@ -560,8 +645,9 @@ int main(int argc, char** argv) {
             std::printf("pipelineStatisticsQuery not available: the D3D-291 statistics check is skipped\n");
         }
 
-        for (auto* r : {&upload, &readback, &target, &gpu_count}) r->reset();
-        for (auto* p : {&mesh_pso, &vs_pso, &refused}) p->reset();
+        for (auto* r : {&upload, &readback, &target, &gpu_count, &gpu_args}) r->reset();
+        for (auto* p : {&mesh_pso, &vs_pso, &refused, &args_pso}) p->reset();
+        args_root.reset();
         root.reset();
         rtv_heap.reset();
         list6.reset();

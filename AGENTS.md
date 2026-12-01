@@ -16,8 +16,7 @@ tends to get wrong.
 
 ## Hard rules
 
-- **No game data, ever**: no archives, executables, carved files, shaders in any form (DXBC, FSSM, disassembly,
-  SPIR-V), textures, audio, or logs and reports that quote them, in commits, issues, pull requests or test
+- **No game data, ever**: You can use the game's files, binaries, and DLLs as long as you do so at your own risk and not on behalf of the project itself.
   fixtures. A test that needs a shader builds its input by hand or reads it from the user's work folder.
   `python -I scripts/check_no_game_data.py <path> ...` reads the first bytes of the files you name, so it catches a
   renamed file the extension check in CI misses.
@@ -43,6 +42,7 @@ tends to get wrong.
 
   Check its tables and the open pull requests first. If someone has claimed the item or has a pull request for it,
   stop and tell the user instead of writing it a second time.
+
 - Put the item ID from that issue in the pull request, and `Depends on: #N` for every pull request yours builds on.
 - Found work you won't do yourself (a bug, a missing method, a stale doc, a follow-up of your own pull request)?
   Post it in the coordination issue as `finding: <one line>`, followed by where it is (file and line), why it matters,

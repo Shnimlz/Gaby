@@ -28,6 +28,7 @@ One run with the per-call D3D12 trace stopped at descriptor-heap creation before
 same inputs and the startup trace alone passed that point. Use the per-call trace for a short, targeted capture.
 For `PresentX`, `#N` counts calls and `shown` counts the frames accepted by the Vulkan swapchain. Match a capture's
 time and source to the trace before treating an increase in either count as evidence of a scene change.
+`GABRIELA_PRESENT_MAX_FPS` accepts 1–240 and spaces out Xbox `PresentX` calls for diagnostic runs.
 
 Set `GABRIELA_TRACE_MESH=1` for targeted diagnostics. It logs amplification PSO rejections with shader hashes
 and the Xbox slot 86 return address, null pipeline binds, direct mesh calls and indirect mesh calls that the

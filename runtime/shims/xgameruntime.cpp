@@ -840,7 +840,7 @@ XSystemAnalyticsInfo __stdcall XSystemGetAnalyticsInfo() {
 // ---- XPackage ----
 
 constexpr size_t XPACKAGE_IDENTIFIER_MAX_LENGTH = 33;
-constexpr char kDefaultPackageIdentifier[XPACKAGE_IDENTIFIER_MAX_LENGTH] = "GabrielaPackageIdentifier00000000";
+constexpr char kDefaultPackageIdentifier[XPACKAGE_IDENTIFIER_MAX_LENGTH] = "GabrielaPackageIdentifier0000000";
 static_assert(sizeof(kDefaultPackageIdentifier) == XPACKAGE_IDENTIFIER_MAX_LENGTH,
               "default package identifier must match XPACKAGE_IDENTIFIER_MAX_LENGTH");
 

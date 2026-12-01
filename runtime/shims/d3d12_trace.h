@@ -31,6 +31,13 @@ inline bool mesh_enabled() noexcept {
 
 inline thread_local void* xbox_pipeline_caller = nullptr;
 
+// Shared monotonic millisecond clock (same epoch across PresentX and mesh trace).
+inline const ULONGLONG start_ms = GetTickCount64();
+
+inline unsigned long long elapsed_ms() noexcept {
+    return static_cast<unsigned long long>(GetTickCount64() - start_ms);
+}
+
 // Callers supply fixed method names and outcomes only. Keep one ordered record per call across threads.
 inline void record(const char* method, const char* outcome = "called") noexcept {
     if (!enabled()) return;

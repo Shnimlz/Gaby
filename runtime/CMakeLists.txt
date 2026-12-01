@@ -2964,10 +2964,12 @@ if(TARGET Vulkan::Headers)
         VERBATIM)
       add_executable(d3d12_mesh_test test/d3d12_mesh_test.cpp shims/d3d12_xs_device.cpp ${GABRIELA_TEST_MS}
                      ${GABRIELA_TEST_MS_COMPUTE} ${GABRIELA_TEST_PS} ${GABRIELA_TEST_VS_FULLSCREEN})
+      add_dependencies(d3d12_mesh_test gta6rt_indirect_count_shader)
       target_link_libraries(d3d12_mesh_test PRIVATE gta6rt_d3d12_com)
       target_compile_definitions(d3d12_mesh_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  GABRIELA_TEST_MS_SPV="${GABRIELA_TEST_MS}" GABRIELA_TEST_PS_SPV="${GABRIELA_TEST_PS}"
-                                 GABRIELA_TEST_VS_FULLSCREEN_SPV="${GABRIELA_TEST_VS_FULLSCREEN}")
+                                 GABRIELA_TEST_VS_FULLSCREEN_SPV="${GABRIELA_TEST_VS_FULLSCREEN}"
+                                 GABRIELA_TEST_INDIRECT_COUNT_SPV="${_indirect_count_spv}")
       target_compile_options(d3d12_mesh_test PRIVATE /W4 /permissive- /utf-8)
       add_test(NAME d3d12_mesh COMMAND d3d12_mesh_test)
       add_test(NAME d3d12_mesh_compute COMMAND d3d12_mesh_test "${GABRIELA_TEST_MS_COMPUTE}")
