@@ -1013,12 +1013,14 @@ private:
         space_.notify_all();
         if (entries_.empty() && in_flight_ == 0) {
             idle_.notify_all();
-            static std::atomic<uint64_t> last_idle_logged{0};
-            const uint64_t done = diag_done_count_.load(std::memory_order_relaxed);
-            if (done >= 8700 && done != last_idle_logged.exchange(done, std::memory_order_relaxed)) {
-                std::lock_guard stats_lock(stats().mutex);
-                std::fprintf(stderr, "[rt] diag: dstorage worker drained idle done=%llu errors=%u\n",
-                             static_cast<unsigned long long>(done), stats().s.ErrorCount);
+            if (trace_requests()) {
+                static std::atomic<uint64_t> last_idle_logged{0};
+                const uint64_t done = diag_done_count_.load(std::memory_order_relaxed);
+                if (done >= 8700 && done != last_idle_logged.exchange(done, std::memory_order_relaxed)) {
+                    std::lock_guard stats_lock(stats().mutex);
+                    std::fprintf(stderr, "[rt] diag: dstorage worker drained idle done=%llu errors=%u\n",
+                                 static_cast<unsigned long long>(done), stats().s.ErrorCount);
+                }
             }
         }
     }

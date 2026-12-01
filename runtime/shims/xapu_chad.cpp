@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -185,7 +187,17 @@ HRESULT decode_packet(ApuConnection& c, const Stream& stream, const ProcessComma
     result.frames = frames;
     result.output_bytes = static_cast<uint32_t>(bytes);
     result.state = frames ? 3 : 2;  // output ready and/or more input wanted
-    if (++c.decoded == 1 || c.decoded % 1000 == 0)
+    ++c.decoded;
+    static const bool trace_pcm = std::getenv("GABRIELA_TRACE_AUDIO") != nullptr;
+    if (trace_pcm && c.decoded <= 16) {
+        float peak = 0;
+        for (size_t i = 0; i < frames * stream.channels; ++i)
+            peak = std::max(peak, std::abs(samples[i]));
+        std::fprintf(stderr, "[rt] audio trace: Opus packet=%llu frames=%u channels=%u peak=%g\n",
+                     static_cast<unsigned long long>(c.decoded), frames, stream.channels,
+                     static_cast<double>(peak));
+    }
+    if (c.decoded == 1 || c.decoded % 1000 == 0)
         std::fprintf(stderr, "[rt] xapu: decoded Opus packets=%llu last_frames=%u channels=%u\n",
                      static_cast<unsigned long long>(c.decoded), frames, stream.channels);
     return S_OK;

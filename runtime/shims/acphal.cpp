@@ -196,9 +196,13 @@ HRESULT AcpHalReleaseShapeContexts() {
 struct AcpHal final {  // no virtual destructor: it would add a slot the title does not know
     virtual HRESULT connect(uint32_t, uint32_t) { return S_OK; }
     virtual HRESULT disconnect() { return S_OK; }
-    virtual HRESULT submit_command(uint32_t, uint32_t, uint32_t, const void*, uint32_t) {
+    virtual HRESULT submit_command(uint32_t command, uint64_t, uint32_t, const void*, uint32_t) {
         static std::atomic<bool> warned{false};
         warn_once(warned, "AcpHal command accepted and dropped: no audio processor on a PC (logged once)");
+        static std::atomic<unsigned> traced{0};
+        if (std::getenv("GABRIELA_TRACE_ACPHAL") &&
+            traced.fetch_add(1, std::memory_order_relaxed) < 32)
+            std::fprintf(stderr, "[rt] acphal: dropped command=%u\n", command);
         return S_OK;
     }
     // Not called by this title. Read elsewhere as PopMessage (bool) and GetNumMessages (count), a hypothesis; 0 is

@@ -934,6 +934,20 @@ public:
             note_direct_heap_indexing(compute_.layout);
             cmd.user_data = compute_user_data();
         }
+        if (max_command_count &&
+            (kind == gabriela::IndirectKind::draw || kind == gabriela::IndirectKind::draw_indexed)) {
+            // The range checks above apply even when the list has no state capable of rasterizing.
+            if (!graphics_pipeline_ || !graphics_.layout || !topology_ ||
+                !(viewport_.width > 0) || !(viewport_.height > 0)) return;
+            note_direct_heap_indexing(graphics_.layout);
+            UserData data;
+            graphics_user_data(false, data);
+            gabriela::Draw draw{graphics_pipeline_, data, draw_views(), depth_, index_, topology_, viewport_,
+                               scissor_, blend_factor_, front_stencil_ref_, back_stencil_ref_,
+                               kind == gabriela::IndirectKind::draw_indexed, 1, 1};
+            draw.indirect = std::make_shared<gabriela::ExecuteIndirect>(cmd);
+            return check(list_.draw(std::move(draw)));
+        }
         check(list_.execute_indirect(cmd));
     }
 

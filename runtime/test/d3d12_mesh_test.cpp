@@ -337,7 +337,8 @@ int main(int argc, char** argv) {
         const D3D12_HEAP_PROPERTIES default_heap{D3D12_HEAP_TYPE_DEFAULT};
         const D3D12_HEAP_PROPERTIES upload_heap{D3D12_HEAP_TYPE_UPLOAD};
         const D3D12_HEAP_PROPERTIES readback_heap{D3D12_HEAP_TYPE_READBACK};
-        Ref<ID3D12Resource> upload, readback, target, gpu_count, gpu_args;
+        Ref<ID3D12Resource> upload, readback, target, gpu_count, gpu_args, gpu_draw;
+        Ref<ID3D12CommandSignature> dispatch_sig, draw_sig;
         Ref<ID3D12RootSignature> args_root;
         Ref<ID3D12PipelineState> args_pso;
         const auto upload_desc = buffer_desc(4096);
@@ -374,6 +375,18 @@ int main(int argc, char** argv) {
             EXPECT(SUCCEEDED(device->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &args_desc,
                                                              D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                                              IID_PPV_ARGS(&gpu_args.p))));
+            const D3D12_DRAW_ARGUMENTS draw_seed{2, 0, 0, 0};
+            std::memcpy(up + args_offset + sizeof(mesh_args_and_count) + sizeof(seed), &draw_seed, sizeof(draw_seed));
+            const auto draw_desc = buffer_desc(sizeof(draw_seed), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            EXPECT(SUCCEEDED(device->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &draw_desc,
+                                                             D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                             IID_PPV_ARGS(&gpu_draw.p))));
+            const D3D12_INDIRECT_ARGUMENT_DESC dispatch_arg{D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
+            const D3D12_INDIRECT_ARGUMENT_DESC draw_arg{D3D12_INDIRECT_ARGUMENT_TYPE_DRAW};
+            const D3D12_COMMAND_SIGNATURE_DESC dispatch_desc{sizeof(seed), 1, &dispatch_arg, 0};
+            const D3D12_COMMAND_SIGNATURE_DESC draw_signature_desc{sizeof(draw_seed), 1, &draw_arg, 0};
+            EXPECT(SUCCEEDED(device->CreateCommandSignature(&dispatch_desc, nullptr, IID_PPV_ARGS(&dispatch_sig.p))));
+            EXPECT(SUCCEEDED(device->CreateCommandSignature(&draw_signature_desc, nullptr, IID_PPV_ARGS(&draw_sig.p))));
             D3D12_ROOT_PARAMETER param{};
             param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
             param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -440,22 +453,6 @@ int main(int argc, char** argv) {
         // The stream's VS PSO: a full-screen triangle through a viewport on the bottom-left quadrant, yellow.
         const D3D12_VIEWPORT bottom_left{0, float(size / 2), float(size / 2), float(size / 2), 0, 1};
         list->RSSetViewports(1, &bottom_left);
-        list->SetPipelineState(vs_pso.p);
-        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        list->SetGraphicsRootConstantBufferView(1, upload_va + 512);
-        list->DrawInstanced(3, 1, 0, 0);
-
-        D3D12_RESOURCE_BARRIER to_copy =
-            transition(target.p, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        list->ResourceBarrier(1, &to_copy);
-        D3D12_TEXTURE_COPY_LOCATION dst{};
-        dst.pResource = readback.p;
-        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        dst.PlacedFootprint = {0, {DXGI_FORMAT_R8G8B8A8_UNORM, size, size, 1, 256}};
-        D3D12_TEXTURE_COPY_LOCATION src{};
-        src.pResource = target.p;
-        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         if (marker) {
             list->CopyBufferRegion(gpu_args.p, 0, upload.p, args_offset + sizeof(mesh_args_and_count),
                                    3 * sizeof(UINT));
@@ -473,6 +470,36 @@ int main(int argc, char** argv) {
             const auto args_ready = transition(gpu_args.p, D3D12_RESOURCE_STATE_COPY_SOURCE,
                                                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
             list->ResourceBarrier(1, &args_ready);
+            // The second dispatch turns the seed into one three-vertex draw. Consume it without a host wait.
+            list->CopyBufferRegion(gpu_draw.p, 0, upload.p, args_offset + sizeof(mesh_args_and_count) + 3 * sizeof(UINT),
+                                   sizeof(D3D12_DRAW_ARGUMENTS));
+            const auto draw_to_uav = transition(gpu_draw.p, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list->ResourceBarrier(1, &draw_to_uav);
+            list->SetComputeRootUnorderedAccessView(0, gpu_draw->GetGPUVirtualAddress());
+            list->ExecuteIndirect(dispatch_sig.p, 1, gpu_args.p, 0, nullptr, 0);
+            const auto draw_ready = transition(gpu_draw.p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                               D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+            list->ResourceBarrier(1, &draw_ready);
+        }
+        list->SetPipelineState(vs_pso.p);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list->SetGraphicsRootConstantBufferView(1, upload_va + 512);
+        if (marker) list->ExecuteIndirect(draw_sig.p, 1, gpu_draw.p, 0, nullptr, 0);
+        else list->DrawInstanced(3, 1, 0, 0);
+
+        D3D12_RESOURCE_BARRIER to_copy =
+            transition(target.p, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->ResourceBarrier(1, &to_copy);
+        D3D12_TEXTURE_COPY_LOCATION dst{};
+        dst.pResource = readback.p;
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint = {0, {DXGI_FORMAT_R8G8B8A8_UNORM, size, size, 1, 256}};
+        D3D12_TEXTURE_COPY_LOCATION src{};
+        src.pResource = target.p;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        if (marker) {
             list->CopyBufferRegion(gpu_count.p, 0, upload.p, args_offset + 3 * sizeof(UINT), sizeof(UINT));
             const auto ready = transition(gpu_count.p, D3D12_RESOURCE_STATE_COPY_DEST,
                                           D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
@@ -645,8 +672,10 @@ int main(int argc, char** argv) {
             std::printf("pipelineStatisticsQuery not available: the D3D-291 statistics check is skipped\n");
         }
 
-        for (auto* r : {&upload, &readback, &target, &gpu_count, &gpu_args}) r->reset();
+        for (auto* r : {&upload, &readback, &target, &gpu_count, &gpu_args, &gpu_draw}) r->reset();
         for (auto* p : {&mesh_pso, &vs_pso, &refused, &args_pso}) p->reset();
+        dispatch_sig.reset();
+        draw_sig.reset();
         args_root.reset();
         root.reset();
         rtv_heap.reset();
@@ -682,7 +711,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (mesh_compute) {
-        if (marker) std::printf("Mesh marker: second draw moved up %u rows\n", size / 2);
+        if (marker) {
+            std::printf("Mesh marker: second draw moved up %u rows\n", size / 2);
+            std::printf("Indirect compute to indirect VS draw: %u yellow pixels matched\n", size * size / 4);
+        }
         std::printf("Mesh as compute: DispatchMesh over X, Y and Z matched all %u pixels\n", size * size);
         return 0;
     }

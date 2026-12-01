@@ -3255,6 +3255,25 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
             p.pipeline = *pipeline;
             p.pipeline.pipeline = vk_pipe;
         } else if (const auto* draw = std::get_if<Draw>(&command)) {
+            if (const auto& ind = draw->indirect) {
+                if (draw->topology == topology_quad_list) return ReplayResult::unsupported;
+                if (!bind(ind->argument_buffer) || !p.binding.buffer) return ReplayResult::unresolved_resource;
+                const VkDeviceSize bytes =
+                    VkDeviceSize(ind->max_count - 1) * ind->stride + detail::indirect_record_size(ind->kind);
+                if (!detail::indirect_range(p.binding, ind->argument_offset, bytes))
+                    return ReplayResult::invalid_indirect_arguments;
+                if (ind->count_buffer) {
+                    const auto* count = resolve(ind->count_buffer);
+                    if (!count || !count->buffer) return ReplayResult::unresolved_resource;
+                    if (!detail::indirect_range(*count, ind->count_offset, sizeof(std::uint32_t)))
+                        return ReplayResult::invalid_indirect_arguments;
+                    p.source = *count;
+                    if (draw->indexed ? !vk.draw_indexed_indirect_count : !vk.draw_indirect_count)
+                        return ReplayResult::unsupported;
+                } else if (draw->indexed ? !vk.draw_indexed_indirect : !vk.draw_indirect) {
+                    return ReplayResult::unsupported;
+                }
+            }
             if (out.draw_count == out.draws.size()) out.draws.emplace_back();
             auto& prepared_draw = out.draws[out.draw_count];
             prepared_draw.reset();
@@ -4356,7 +4375,23 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                 vk.bind_vertex_buffers2(command_buffer, slot, 1, &d.vertex_buffers[slot], &d.vertex_offsets[slot],
                                         &d.vertex_sizes[slot], &d.vertex_strides[slot]);
             }
-            if (draw->mesh) {
+            if (const auto& ind = draw->indirect) {
+                const VkDeviceSize args = p.binding.buffer_offset + ind->argument_offset;
+                const VkDeviceSize count = p.source.buffer_offset + ind->count_offset;
+                if (draw->indexed) {
+                    vk.bind_index_buffer(command_buffer, d.index_buffer, d.index_offset, d.index_type);
+                    if (ind->count_buffer)
+                        vk.draw_indexed_indirect_count(command_buffer, p.binding.buffer, args, p.source.buffer,
+                                                       count, ind->max_count, ind->stride);
+                    else
+                        vk.draw_indexed_indirect(command_buffer, p.binding.buffer, args, ind->max_count, ind->stride);
+                } else if (ind->count_buffer) {
+                    vk.draw_indirect_count(command_buffer, p.binding.buffer, args, p.source.buffer,
+                                           count, ind->max_count, ind->stride);
+                } else {
+                    vk.draw_indirect(command_buffer, p.binding.buffer, args, ind->max_count, ind->stride);
+                }
+            } else if (draw->mesh) {
                 if (graphics.mesh_compute)
                     vk.draw(command_buffer, d.mesh_draw_vertices, 1, 0, 0);
                 else

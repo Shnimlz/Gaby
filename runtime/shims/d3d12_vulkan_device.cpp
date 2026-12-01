@@ -7346,6 +7346,21 @@ public:
         if (!out) return E_UNEXPECTED;  // the host's answer for a valid description and no output
         gabriela::IndirectKind kind;
         const auto terminal = desc->pArgumentDescs[desc->NumArgumentDescs - 1].Type;
+        if (terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH && d3d12_trace::mesh_enabled()) {
+            static std::atomic<unsigned> traced{0};
+            if (traced.fetch_add(1, std::memory_order_relaxed) < 32) {
+                std::string types;
+                for (UINT i = 0; i < desc->NumArgumentDescs && i < 16; ++i) {
+                    if (i) types += ',';
+                    types += std::to_string(static_cast<unsigned>(desc->pArgumentDescs[i].Type));
+                }
+                std::fprintf(stderr, "[rt] mesh trace: elapsed_ms=%llu signature stride=%u count=%u "
+                                     "mesh_offset=%llu root=%u types=%s\n",
+                             d3d12_trace::elapsed_ms(), desc->ByteStride, desc->NumArgumentDescs,
+                             static_cast<unsigned long long>(size - sizeof(D3D12_DISPATCH_MESH_ARGUMENTS)),
+                             unsigned(root_signature != nullptr), types.c_str());
+            }
+        }
         const bool mesh_as_dispatch = terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH && !state_.info.mesh_shader;
         switch (terminal) {
         case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW: kind = gabriela::IndirectKind::draw; break;
