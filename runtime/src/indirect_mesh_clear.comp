@@ -1,0 +1,20 @@
+// Zeros only the active scratch range for one indirect --mesh-compute draw using the dword count written by
+// indirect_mesh_args.comp at cmd_words[cmd_dwords_index]. Each invocation clears 8 dwords (32 bytes).
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Cmds { uint cmd_words[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Scratch { uint scratch_words[]; };
+
+layout(push_constant) uniform Constants {
+    uint cmd_dwords_index;
+    uint scratch_word_offset;
+} pc;
+
+void main() {
+    uint total = cmd_words[pc.cmd_dwords_index];
+    uint base = gl_GlobalInvocationID.x * 8u;
+    for (uint j = 0u; j < 8u; ++j) {
+        if (base + j < total) scratch_words[pc.scratch_word_offset + base + j] = 0u;
+    }
+}

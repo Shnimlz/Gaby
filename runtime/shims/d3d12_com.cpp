@@ -22,6 +22,7 @@
 #include <cstring>
 #include <mutex>
 #include <set>
+#include <source_location>
 #include <string>
 #include <thread>
 #include <utility>
@@ -206,6 +207,7 @@ public:
     const gabriela::CommandList& commands() const { return list_; }
     // The descriptor tables this recording binds (console VAs), for the scan before a submission.
     const std::vector<std::pair<std::uint64_t, std::uint32_t>>& tables() const { return tables_; }
+    const std::vector<std::uint64_t>& direct_heaps() const { return direct_heaps_; }
     // The pipeline states and root signatures the recording names (it holds a reference to each until Reset).
     const std::vector<IUnknown*>& pinned() const { return held_; }
     UINT front_stencil_ref() const { return front_stencil_ref_; }
@@ -224,13 +226,17 @@ public:
     // reports it.
     HRESULT STDMETHODCALLTYPE Close() override {
         constexpr auto method = "ID3D12GraphicsCommandList::Close";
-        if (list_.queries_open()) invalid_ = true;
+        check(!list_.queries_open());
         if (!list_.close()) return d3d12_trace::result(method, E_FAIL);
         stop_recording();
         const HRESULT hr = invalid_ ? E_INVALIDARG : S_OK;
-        if (traced_indirect_mesh_)
+        if (traced_mesh_)
             std::fprintf(stderr, "[rt] mesh trace: elapsed_ms=%llu Close list=%p hr=0x%08lx\n",
                          d3d12_trace::elapsed_ms(), static_cast<void*>(this), static_cast<unsigned long>(hr));
+        if (traced_mesh_ && invalid_)
+            std::fprintf(stderr, "[rt] mesh trace: elapsed_ms=%llu first invalid list=%p method=%s line=%u\n",
+                         d3d12_trace::elapsed_ms(), static_cast<void*>(this), first_invalid_.function_name(),
+                         static_cast<unsigned>(first_invalid_.line()));
         return d3d12_trace::result(method, hr);
     }
 
@@ -245,9 +251,10 @@ public:
         if (!list_.reset()) return d3d12_trace::result(method, E_FAIL);  // D3D12 resets only closed lists
         record_into(command_allocator);
         invalid_ = false;
-        traced_indirect_mesh_ = false;
+        traced_mesh_ = false;
         calls_.clear();
         tables_.clear();
+        direct_heaps_.clear();
         release_held();  // what the old recording used: it was replayed at ExecuteCommandLists
         reset_state(state);  // Reset returns every list state to its default
         if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE) set_initial_pipeline(state);  // reset_state holds it
@@ -513,20 +520,32 @@ public:
     // (D3D12_MS_DISPATCH_MAX_THREAD_GROUPS_PER_GRID); a larger grid is a recording error.
     void STDMETHODCALLTYPE DispatchMesh(UINT x, UINT y, UINT z) override {
         d3d12_trace::record("ID3D12GraphicsCommandList6::DispatchMesh");
-        if (d3d12_trace::mesh_enabled())
+        if (d3d12_trace::mesh_enabled()) {
+            traced_mesh_ = true;
             std::fprintf(stderr, "[rt] mesh trace: elapsed_ms=%llu direct list=%p pipeline=%llu groups=%u,%u,%u\n",
                          d3d12_trace::elapsed_ms(), static_cast<void*>(this),
                          static_cast<unsigned long long>(graphics_pipeline_), x, y, z);
+        }
         if (x > 65535 || y > 65535 || z > 65535 || std::uint64_t(x) * y * z > (1u << 22)) return check(false);
         if (!graphics_pipeline_ || !graphics_.layout) return check(false);
         note_direct_heap_indexing(graphics_.layout);
+        if (graphics_.unresolved_root_mask) {
+            note_once("DispatchMesh skipped: unresolved root view VA");
+            return;
+        }
         if (!(viewport_.width > 0) || !(viewport_.height > 0)) return;  // as record_draw: nothing is rasterized
         UserData data;
-        if (!graphics_user_data(true, data))
+        UserData mesh_data;
+        bool split_mesh_data = false;
+        if (!mesh_user_data(data, mesh_data, split_mesh_data))
             return stub("DispatchMesh(root arguments past s16: the mesh and pixel windows overlap)");
         gabriela::Draw draw{graphics_pipeline_, data, draw_views(), depth_, {}, 0, viewport_,
                            scissor_, blend_factor_, front_stencil_ref_, back_stencil_ref_, false, x, y, z, 0, 0};
         draw.mesh = true;
+        if (split_mesh_data) {
+            draw.mesh_user_data = mesh_data;
+            draw.split_mesh_user_data = true;
+        }
         check(list_.draw(std::move(draw)));
     }
 
@@ -869,7 +888,7 @@ public:
         const UINT stride = sig->stride();
         const bool trace_mesh = (sig->mesh_as_dispatch() || kind == gabriela::IndirectKind::dispatch_mesh) &&
                                 d3d12_trace::mesh_enabled();
-        traced_indirect_mesh_ |= trace_mesh;
+        traced_mesh_ |= trace_mesh;
         if (sig->mesh_as_dispatch() && trace_mesh)
             std::fprintf(stderr,
                          "[rt] mesh trace: elapsed_ms=%llu indirect mapped to compute list=%p pipeline=%llu max=%u "
@@ -907,6 +926,7 @@ public:
                 kind == gabriela::IndirectKind::draw ? sizeof(D3D12_DRAW_ARGUMENTS)
                 : kind == gabriela::IndirectKind::draw_indexed ? sizeof(D3D12_DRAW_INDEXED_ARGUMENTS)
                 : kind == gabriela::IndirectKind::dispatch ? sizeof(D3D12_DISPATCH_ARGUMENTS)
+                : kind == gabriela::IndirectKind::dispatch_mesh_compute ? sizeof(D3D12_DISPATCH_MESH_ARGUMENTS)
                 : 0;
             if (!record_size || stride < record_size || stride % 4 != 0)
                 return check(false);
@@ -922,6 +942,38 @@ public:
         cmd.argument_offset = argument_buffer_offset;
         cmd.count_buffer = count_buffer ? resource_id(count_buffer) : 0;
         cmd.count_offset = count_buffer ? count_buffer_offset : 0;
+        if (kind == gabriela::IndirectKind::dispatch_mesh_compute) {
+            if (trace_mesh)
+                std::fprintf(stderr,
+                             "[rt] mesh trace: elapsed_ms=%llu indirect_mesh_compute list=%p pipeline=%llu max=%u "
+                             "stride=%u count=%d\n",
+                             d3d12_trace::elapsed_ms(), static_cast<void*>(this),
+                             static_cast<unsigned long long>(graphics_pipeline_), max_command_count, stride,
+                             count_buffer ? 1 : 0);
+            if (!max_command_count) return;
+            if (!graphics_pipeline_ || !graphics_.layout) return check(false);
+            if (!(viewport_.width > 0) || !(viewport_.height > 0)) return;
+            note_direct_heap_indexing(graphics_.layout);
+            if (graphics_.unresolved_root_mask) {
+                note_once("ExecuteIndirect(DISPATCH_MESH) skipped: unresolved root view VA");
+                return;
+            }
+            UserData data;
+            UserData mesh_data;
+            bool split_mesh_data = false;
+            if (!mesh_user_data(data, mesh_data, split_mesh_data))
+                return stub("ExecuteIndirect(DISPATCH_MESH root arguments past s16: the mesh and pixel windows overlap)");
+            gabriela::Draw draw{graphics_pipeline_, data, draw_views(), depth_, {}, 0, viewport_,
+                               scissor_, blend_factor_, front_stencil_ref_, back_stencil_ref_,
+                               false, 1, 1, 1, 0, 0};
+            draw.mesh = true;
+            draw.indirect = std::make_shared<gabriela::ExecuteIndirect>(cmd);
+            if (split_mesh_data) {
+                draw.mesh_user_data = mesh_data;
+                draw.split_mesh_user_data = true;
+            }
+            return check(list_.draw(std::move(draw)));
+        }
         if (kind == gabriela::IndirectKind::dispatch && max_command_count) {  // the pipeline and root arguments a Dispatch would record
             if (!compute_pipeline_ || !compute_.layout) {
                 if (trace_mesh)
@@ -932,6 +984,10 @@ public:
             }
             cmd.pipeline = compute_pipeline_;
             note_direct_heap_indexing(compute_.layout);
+            if (compute_.unresolved_root_mask) {
+                note_once("ExecuteIndirect(DISPATCH) skipped: unresolved root view VA");
+                return;
+            }
             cmd.user_data = compute_user_data();
         }
         if (max_command_count &&
@@ -940,8 +996,11 @@ public:
             if (!graphics_pipeline_ || !graphics_.layout || !topology_ ||
                 !(viewport_.width > 0) || !(viewport_.height > 0)) return;
             note_direct_heap_indexing(graphics_.layout);
-            UserData data;
-            graphics_user_data(false, data);
+            if (graphics_.unresolved_root_mask) {
+                note_once("ExecuteIndirect(DRAW) skipped: unresolved root view VA");
+                return;
+            }
+            UserData data = graphics_user_data();
             gabriela::Draw draw{graphics_pipeline_, data, draw_views(), depth_, index_, topology_, viewport_,
                                scissor_, blend_factor_, front_stencil_ref_, back_stencil_ref_,
                                kind == gabriela::IndirectKind::draw_indexed, 1, 1};
@@ -1110,8 +1169,11 @@ private:
         return out;
     }
 
-    void check(bool ok) {
-        if (!ok) invalid_ = true;
+    void check(bool ok, const std::source_location where = std::source_location::current()) {
+        if (!ok && !invalid_) {
+            invalid_ = true;
+            first_invalid_ = where;
+        }
     }
 
     void stop_recording() {
@@ -1250,6 +1312,7 @@ private:
     struct RootState {
         const RootArgumentLayout* layout = nullptr;
         std::array<std::uint32_t, rt::rootsig::kMaxUserSgprs> data{};
+        std::uint64_t unresolved_root_mask = 0;
     };
 
     // D3D12 leaves root arguments undefined after a root-signature change; they start at zero here. Setting the
@@ -1265,6 +1328,7 @@ private:
         hold(signature);  // state.layout points into it
         state.layout = layout;
         state.data = {};
+        state.unresolved_root_mask = 0;
         if (signature && !state.layout) stub("ID3D12GraphicsCommandList::Set*RootSignature(foreign root signature)");
         // CreateRootSignature accepted it for the other bind point only (its log line says why).
         if (layout && !(is_compute(state) ? layout->compute_ok : layout->graphics_ok)) {
@@ -1334,10 +1398,17 @@ private:
         // A root view into the title's own memory (a slot-133 buffer, a constant ring) gets the console VA of a GPU
         // copy of it, so the shader's heap_base + VA reaches it (src/title_va_alias.h). A descriptor table is in one
         // of the layer's heaps: kept, and its buffer V#s are rewritten the same way before each submission.
-        if (type == rt::rootsig::ParamType::Descriptor)
-            va = gabriela::title_va_aliases().resolve(va, kRootViewBytes, gabriela::TitleVaAliases::root_view);
-        else if (va && p->table_descriptors && (tables_.empty() || tables_.back().first != va))
-            tables_.push_back({va, p->table_descriptors});
+        if (type == rt::rootsig::ParamType::Descriptor) {
+            if (index < 64) state.unresolved_root_mask &= ~(std::uint64_t(1) << index);
+            if (!resolve_shader_root_va(attached_device(), va, kRootViewBytes) && index < 64)
+                state.unresolved_root_mask |= std::uint64_t(1) << index;
+        } else if (va && p->table_descriptors) {
+            if (!tables_.empty() && tables_.back().first == va) {
+                tables_.back().second = std::max(tables_.back().second, p->table_descriptors);
+            } else {
+                tables_.push_back({va, p->table_descriptors});
+            }
+        }
         const std::uint32_t first = first_dword(state, *p);
         write(state, first, std::uint32_t(va));
         // A descriptor table is one dword at both bind points, the 32-bit VA of its first descriptor (the heaps live
@@ -1348,14 +1419,16 @@ private:
     D3D12_COMMAND_LIST_TYPE type_;
     CommandAllocator* allocator_ = nullptr;  // referenced while the list is open
     gabriela::CommandList list_;
+    std::source_location first_invalid_{};
     bool invalid_ = false;
-    bool traced_indirect_mesh_ = false;
+    bool traced_mesh_ = false;
     UINT front_stencil_ref_ = 0;
     UINT back_stencil_ref_ = 0;
     RootState compute_;
     RootState graphics_;
     std::uintptr_t compute_pipeline_ = 0;
     std::uintptr_t graphics_pipeline_ = 0;
+    bool graphics_mesh_compute_ = false;
     ID3D12DescriptorHeap* cbv_srv_uav_heap_ = nullptr;
     ID3D12DescriptorHeap* sampler_heap_ = nullptr;
     D3D12_GPU_VIRTUAL_ADDRESS cbv_srv_uav_base_ = 0;
@@ -1365,6 +1438,8 @@ private:
     gabriela::IndexBufferView index_{};
     // SetGraphicsRootDescriptorTable / SetComputeRootDescriptorTable: VA, CBV/SRV/UAV slots the signature declares
     std::vector<std::pair<std::uint64_t, std::uint32_t>> tables_;
+    // Bound CBV/SRV/UAV heap base VAs used with CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED (which bind no root table).
+    std::vector<std::uint64_t> direct_heaps_;
     // The span a root view may read: D3D12's largest constant buffer (4096 x 16 bytes).
     static constexpr std::uint64_t kRootViewBytes = 65536;
     gabriela::Viewport viewport_{};
@@ -1424,6 +1499,7 @@ private:
         hold(state);
         compute_pipeline_ = compute_pipeline_id(state);
         graphics_pipeline_ = graphics_pipeline_id(state);
+        graphics_mesh_compute_ = graphics_pipeline_is_mesh_compute(state);
         if (state && !compute_pipeline_ && !graphics_pipeline_)
             stub("ID3D12GraphicsCommandList::SetPipelineState(pipeline from another device)");
     }
@@ -1442,10 +1518,15 @@ private:
         if ((cbv && cbv != cbv_srv_uav_heap_) || (smp && smp != sampler_heap_)) check(false);
     }
 
-    void note_direct_heap_indexing(const RootArgumentLayout* layout) const {
+    void note_direct_heap_indexing(const RootArgumentLayout* layout) {
         if (!layout) return;
-        if ((layout->flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) && !cbv_srv_uav_heap_)
-            note_once("draw/dispatch uses CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED with no CBV/SRV/UAV heap bound");
+        if (layout->flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) {
+            if (!cbv_srv_uav_heap_)
+                note_once("draw/dispatch uses CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED with no CBV/SRV/UAV heap bound");
+            else if (cbv_srv_uav_base_ &&
+                     std::find(direct_heaps_.begin(), direct_heaps_.end(), cbv_srv_uav_base_) == direct_heaps_.end())
+                direct_heaps_.push_back(cbv_srv_uav_base_);
+        }
         if ((layout->flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) && !sampler_heap_)
             note_once("draw/dispatch uses SAMPLER_HEAP_DIRECTLY_INDEXED with no sampler heap bound");
     }
@@ -1469,23 +1550,45 @@ private:
         return data;
     }
 
-    // The user data a draw records: the graphics root arguments and the heap bases from s8, where the vertex, pixel
-    // and geometry stages read them. A mesh shader reads the same SGPRs from s16 (rt::rootsig::stage_base) while the
-    // pixel shader of its pipeline still reads from s8, and both read one push-constant block; so for a mesh draw
-    // the window [s8, end) is also copied eight SGPRs up. When the two windows overlap (the arguments and heap
-    // bases take more than eight SGPRs) or the upper one passes s31, no block can serve both stages: false, and the
-    // caller refuses the draw (a per-stage window is open, docs/d3d12_vulkan.md section 3.5).
-    bool graphics_user_data(bool mesh, UserData& data) const {
-        data = graphics_.data;
+    // The user data for non-mesh graphics draws: the graphics root arguments and heap bases from s8.
+    UserData graphics_user_data() const {
+        UserData data = graphics_.data;
+        if (const RootArgumentLayout* layout = graphics_.layout)
+            write_heap_bases(data, layout->graphics_resource_heap_sgpr, layout->graphics_sampler_heap_sgpr);
+        return data;
+    }
+
+    // For mesh draws, MS reads [s16, s31] while PS reads [s8, end). When the windows are disjoint (end <= s16),
+    // one push block serves both stages; when they overlap (end > s16), --mesh-compute still runs MS (compute) and
+    // mesh_vs + PS (graphics) in separate vkCmdPushConstants calls, so each receives its uncorrupted window.
+    bool mesh_user_data(UserData& data, UserData& mesh_data, bool& split_mesh_data) const {
+        data = graphics_user_data();
+        split_mesh_data = false;
         const RootArgumentLayout* layout = graphics_.layout;
         if (!layout) return true;
-        write_heap_bases(data, layout->graphics_resource_heap_sgpr, layout->graphics_sampler_heap_sgpr);
-        if (!mesh) return true;
         constexpr std::uint32_t base = rt::rootsig::stage_base(rt::rootsig::Stage::Pixel);
         constexpr std::uint32_t shift = rt::rootsig::stage_base(rt::rootsig::Stage::Mesh) - base;
         const std::uint32_t end = layout->graphics_end_sgpr;
-        if (end > base + shift || end + shift > data.size()) return false;
-        for (std::uint32_t s = base; s < end; ++s) data[s + shift] = data[s];
+        if (end <= base + shift && end + shift <= data.size()) {
+            for (std::uint32_t s = base; s < end; ++s) data[s + shift] = data[s];
+            return true;
+        }
+        if (!graphics_mesh_compute_) return false;
+        mesh_data = data;
+        const std::uint32_t copy_end = std::min<std::uint32_t>(end, std::uint32_t(data.size() - shift));
+        for (std::uint32_t s = base; s < copy_end; ++s) mesh_data[s + shift] = data[s];
+        split_mesh_data = true;
+        static std::atomic<bool> logged_split{false};
+        if (!logged_split.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr,
+                         "[rt] d3d12: split mesh/pixel push windows (end=s%u, copy=s%u..s%u -> s%u..s%u, flags=0x%x, "
+                         "res_sgpr=%u, smp_sgpr=%u)\n",
+                         end, base, copy_end > base ? copy_end - 1 : base,
+                         base + shift, copy_end > base ? copy_end + shift - 1 : base + shift,
+                         layout->flags, layout->graphics_resource_heap_sgpr, layout->graphics_sampler_heap_sgpr);
+        }
+        if (end + shift > data.size())
+            note_once("mesh_compute split window: trailing graphics root arguments past s23 exceed s16..s31");
         return true;
     }
 
@@ -1529,6 +1632,10 @@ private:
     void record_dispatch(UINT x, UINT y, UINT z) {
         if (!compute_pipeline_ || !compute_.layout) return check(false);
         note_direct_heap_indexing(compute_.layout);
+        if (compute_.unresolved_root_mask) {
+            note_once("Dispatch skipped: unresolved root view VA");
+            return;
+        }
         check(list_.dispatch({compute_pipeline_, compute_user_data(), x, y, z}));
     }
 
@@ -1585,11 +1692,14 @@ private:
         }
         if (!graphics_pipeline_ || !graphics_.layout || !topology_) return check(false);
         note_direct_heap_indexing(graphics_.layout);
+        if (graphics_.unresolved_root_mask) {
+            note_once("Draw skipped: unresolved root view VA");
+            return;
+        }
         // No viewport (never set, or unbound with RSSetViewports(0)) or an empty one: D3D12 rasterizes nothing,
         // and Vulkan forbids a 0x0 viewport, so the draw is not recorded.
         if (!(viewport_.width > 0) || !(viewport_.height > 0)) return;
-        UserData data;
-        graphics_user_data(false, data);  // the vertex window alone always fits
+        UserData data = graphics_user_data();  // the vertex window alone always fits
         if (n == 1 || n == 3 || n == 4 || n == 2400 || n == 2401) {
             std::fprintf(stderr, "[rt] diag: draw #%llu nonzero sgprs:", static_cast<unsigned long long>(n));
             for (std::size_t si = 0; si < data.size(); ++si)
@@ -1845,9 +1955,12 @@ public:
         // console VA before the copies are refreshed for this submission (src/title_va_alias.h).
         {
             std::map<std::uint64_t, std::uint32_t> tables;  // each table once, with the most slots it was bound with
-            for (const GraphicsCommandList* list : graphics)
+            std::set<std::uint64_t> direct_heaps;
+            for (const GraphicsCommandList* list : graphics) {
                 for (const auto& [table, descriptors] : list->tables())
                     tables[table] = std::max(tables[table], descriptors);
+                for (std::uint64_t heap : list->direct_heaps()) direct_heaps.insert(heap);
+            }
             if (!tables.empty()) {
                 const auto start = std::chrono::steady_clock::now();
                 for (auto it = tables.begin(); it != tables.end(); ++it)
@@ -1856,6 +1969,7 @@ public:
                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
                         .count()));
             }
+            for (std::uint64_t heap : direct_heaps) scan_direct_descriptor_heap(this->attached_device(), heap);
         }
         last_result_ = queue_.execute(recorded, [&graphics] { return pin_lists(graphics); });
         d3d12_trace::record(method, last_result_ == gabriela::ReplayResult::success ? "ok" : "failed");

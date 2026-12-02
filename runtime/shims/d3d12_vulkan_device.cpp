@@ -25,6 +25,7 @@ extern "C" void gabriela_diag_note_video_upload();
 #include "../src/uav_clear.h"
 #include "../src/vulkan_bindless.h"
 #include "../src/vulkan_memory.h"
+#include "../src/vulkan_title_image_pool.h"
 #include "../src/resource_tiling.h"
 #include "../src/cached_pso.h"
 #include "../src/conservative_raster.h"
@@ -213,6 +214,12 @@ public:
     ShadowPages(const ShadowPages&) = delete;
     ShadowPages& operator=(const ShadowPages&) = delete;
 
+    struct Job {
+        std::size_t offset, bytes;
+        bool streaming;
+    };
+
+    const std::uint8_t* pages() const { return pages_; }
     std::uint8_t* shadow() const { return shadow_; }
     std::size_t size() const { return size_; }
     bool contains(std::uintptr_t address) const {
@@ -220,6 +227,7 @@ public:
         return page >= begin_ && page < end_ && end_ - page >= kPage;
     }
     std::uint64_t faults() const { return faults_.load(std::memory_order_relaxed); }
+    const std::vector<Job>& last_jobs() const { return jobs_; }
 
     // Brings the shadow up to date with the pages. Returns the bytes copied from them.
     std::size_t refresh(std::chrono::steady_clock::duration* planning = nullptr) {
@@ -348,10 +356,6 @@ private:
         kPinned = 8,     // a kernel write into it may be in flight (gabriela::kernel_writes)
     };
     enum class Kind { zero, writable, read_only, unwatched };
-    struct Job {
-        std::size_t offset, bytes;
-        bool streaming;
-    };
 
     static Kind classify(const MEMORY_BASIC_INFORMATION& region) {
         if (region.State != MEM_COMMIT || (region.Protect & PAGE_GUARD)) return Kind::zero;
@@ -1036,6 +1040,8 @@ struct DeviceState {
     PFN_vkGetPhysicalDeviceImageFormatProperties image_format_properties = nullptr;
     PFN_vkGetPhysicalDeviceImageFormatProperties2 image_format_properties2 = nullptr;
     PFN_vkGetDeviceImageMemoryRequirements image_requirements = nullptr;  // Vulkan 1.3 or VK_KHR_maintenance4
+    PFN_vkGetImageMemoryRequirements2 bound_image_requirements = nullptr;
+    gabriela::TitleImagePool title_image_pool;
     LUID luid{};       // VkPhysicalDeviceIDProperties::deviceLUID; zero when the driver reports none
     // An integrated GPU (VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU): D3D12_FEATURE_ARCHITECTURE answers UMA, the custom
     // heap equivalents are in MEMORY_POOL_L0 and custom heaps in L1 are refused, as the host runtime does there.
@@ -1084,14 +1090,66 @@ struct DeviceState {
     // pages the driver would not import. Each is brought up to date from the title's pages before every submission
     // of command lists (VulkanContext::set_before_execute), copying only what the title wrote since the last one
     // (ShadowPages). The first refresh and then every 4096th are logged with what they cost.
+    // Serializes descriptor-shadow refreshes and scans across queues so no queue can observe clean (kProtected)
+    // pages while another queue is still translating their raw title V#s inside arena.mapped.
+    // Lock order: descriptor_refresh_mutex -> title_window_mutex -> shadow_mutex.
+    std::mutex descriptor_refresh_mutex;
     std::mutex shadow_mutex;  // nothing else is taken under it but the ShadowPages' own locks
     std::vector<ShadowPagesPtr> shadows;
     std::vector<ShadowPagesPtr> descriptor_shadows;
+    std::mutex non_arena_gpu_va_mutex;
+    std::map<std::uint64_t, std::uint64_t> non_arena_gpu_vas;  // [base, end) for standalone BDA buffers
+    std::mutex unresolved_log_mutex;
+    std::set<std::uint64_t> logged_unresolved_vas;
+    std::atomic<std::uint64_t> blocked_unresolved_vas{0};
     std::uint64_t shadow_submissions = 0;
     std::uint64_t shadow_bytes = 0;     // copied since the last log line
     double shadow_ms = 0;               // spent since the last log line
     std::chrono::steady_clock::duration shadow_planning{};
     std::uint64_t shadow_faults = 0;    // the write faults counted at the last log line
+
+    struct DescriptorShadowBatch {
+        VkDeviceSize arena_offset = 0;
+        std::size_t shadow_size = 0;
+        const std::uint8_t* pages = nullptr;
+        std::vector<ShadowPages::Job> jobs;
+    };
+
+    void register_non_arena_gpu_va(std::uint64_t base, std::uint64_t size) {
+        const std::uint64_t span = std::max<std::uint64_t>(size, 1);
+        const std::uint64_t end = span > UINT64_MAX - base ? UINT64_MAX : base + span;
+        std::lock_guard lock(non_arena_gpu_va_mutex);
+        non_arena_gpu_vas[base] = end;
+    }
+    void unregister_non_arena_gpu_va(std::uint64_t base) {
+        std::lock_guard lock(non_arena_gpu_va_mutex);
+        non_arena_gpu_vas.erase(base);
+    }
+    bool is_valid_non_arena_gpu_va(std::uint64_t va) {
+        std::lock_guard lock(non_arena_gpu_va_mutex);
+        auto it = non_arena_gpu_vas.upper_bound(va);
+        if (it == non_arena_gpu_vas.begin()) return false;
+        --it;
+        return va < it->second;
+    }
+    bool is_gpu_reachable_va(std::uint64_t va) {
+        return (arena.size && va < arena.size) || is_valid_non_arena_gpu_va(va);
+    }
+    void note_unresolved_va(const char* source, const char* kind, std::uint64_t va, std::uint64_t bytes,
+                            std::uint64_t heap_off = ~std::uint64_t(0)) {
+        const std::uint64_t n = blocked_unresolved_vas.fetch_add(1, std::memory_order_relaxed) + 1;
+        bool should_log = false;
+        {
+            std::lock_guard lock(unresolved_log_mutex);
+            if (logged_unresolved_vas.size() < 64 && logged_unresolved_vas.insert(va).second) should_log = true;
+        }
+        if (should_log || n <= 8 || (n & (n - 1)) == 0) {
+            std::fprintf(stderr,
+                         "[rt] d3d12: BLOCKED unresolved %s %s va=0x%llx bytes=%llu heap_off=0x%llx (#%llu)\n",
+                         source, kind, static_cast<unsigned long long>(va), static_cast<unsigned long long>(bytes),
+                         static_cast<unsigned long long>(heap_off), static_cast<unsigned long long>(n));
+        }
+    }
 
     void add_shadow(ShadowPagesPtr pages) {
         std::lock_guard lock(shadow_mutex);
@@ -1101,9 +1159,41 @@ struct DeviceState {
         std::lock_guard lock(shadow_mutex);
         descriptor_shadows.push_back(std::move(pages));
     }
-    void refresh_descriptor_shadows() {
+    bool make_shadow_batch(const ShadowPages* s, DescriptorShadowBatch& out) const {
+        if (!s || s->last_jobs().empty() || !arena.mapped) return false;
+        const std::uint8_t* dst = s->shadow();
+        if (dst < arena.mapped || dst >= arena.mapped + arena.size) return false;
+        out.arena_offset = VkDeviceSize(dst - arena.mapped);
+        if (s->size() > arena.size - out.arena_offset) return false;
+        out.shadow_size = s->size();
+        out.pages = s->pages();
+        out.jobs = s->last_jobs();
+        return true;
+    }
+    bool is_heap_covered_by_descriptor_shadow(VkDeviceSize heap_begin, VkDeviceSize heap_end) {
+        if (!arena.mapped) return false;
         std::lock_guard lock(shadow_mutex);
-        for (const ShadowPagesPtr& s : descriptor_shadows) s->refresh();
+        for (const ShadowPagesPtr& s : descriptor_shadows) {
+            if (s->shadow() < arena.mapped || s->shadow() >= arena.mapped + arena.size) continue;
+            const VkDeviceSize s_begin = VkDeviceSize(s->shadow() - arena.mapped);
+            const VkDeviceSize s_end = s_begin + s->size();
+            if (heap_begin >= s_begin && heap_end <= s_end) return true;
+        }
+        return false;
+    }
+    void refresh_descriptor_shadows() {
+        std::lock_guard refresh_lock(descriptor_refresh_mutex);
+        std::vector<DescriptorShadowBatch> batches;
+        {
+            std::lock_guard lock(shadow_mutex);
+            for (const ShadowPagesPtr& s : descriptor_shadows) {
+                s->refresh();
+                DescriptorShadowBatch batch;
+                if (make_shadow_batch(s.get(), batch)) batches.push_back(std::move(batch));
+            }
+        }
+        // Release shadow_mutex before scanning: resolve_title_memory takes title_window_mutex (must precede shadow_mutex).
+        if (!batches.empty()) scan_shadow_batches(batches);
     }
     void remove_shadow(const std::uint8_t* mapped) {
         std::lock_guard lock(shadow_mutex);
@@ -1153,7 +1243,7 @@ struct DeviceState {
         std::uint64_t shader_va;
     };
     static constexpr std::uint64_t kTitleWindowAlign = 65536;
-    static constexpr std::uint64_t kTitleWindowMax = 16ull << 20;  // the most one address pulls in
+    static constexpr std::uint64_t kTitleWindowMax = 64ull << 20;  // the most one address pulls in
     std::mutex title_window_mutex;  // taken before shadow_mutex, never under it
     std::vector<TitleWindow> title_windows;
     struct TitleInputWindow {
@@ -1269,27 +1359,224 @@ struct DeviceState {
         return true;
     }
 
-    // The shader-visible CBV/SRV/UAV heaps (arena offset -> end), for the scan of bound tables before a submission.
+    // The shader-visible CBV/SRV/UAV heaps (arena offset -> end), for the scan of bound tables and directly-indexed heaps.
     std::mutex cbv_heap_mutex;
     std::map<VkDeviceSize, VkDeviceSize> cbv_heaps;
     static constexpr VkDeviceSize kTableScanDescriptors = 1024;  // per table and submission
+
+    bool find_cbv_heap(VkDeviceSize offset, VkDeviceSize& begin, VkDeviceSize& end) {
+        std::lock_guard lock(cbv_heap_mutex);
+        auto it = cbv_heaps.upper_bound(offset);
+        if (it == cbv_heaps.begin()) return false;
+        --it;
+        if (offset >= it->second) return false;
+        begin = it->first;
+        end = it->second;
+        return true;
+    }
+
+    std::atomic<std::uint64_t> skipped_high_va_logs{0};
+    void note_skipped_high_va(const char* source, VkDeviceSize at, std::uint64_t base, std::uint64_t bytes,
+                              std::uint32_t w0, std::uint32_t w1, std::uint32_t w2, std::uint32_t w3,
+                              const MEMORY_BASIC_INFORMATION& mbi, std::uint64_t commit_avail, bool in_title,
+                              const char* reason) {
+        if (base < 0x100000000ull || is_gpu_reachable_va(base)) return;
+        if (mbi.State != MEM_COMMIT || !mbi.Protect || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return;
+        const std::uint64_t n = skipped_high_va_logs.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n > 16) return;
+        std::lock_guard lock(unresolved_log_mutex);
+        std::fprintf(stderr,
+                     "[rt] diag: skipped committed high-VA V# #%llu (%s): source=%s at=0x%llx base=0x%llx "
+                     "bytes=0x%llx w=[%08x %08x %08x %08x] mbi_type=0x%lx protect=0x%lx commit_avail=0x%llx in_title=%d\n",
+                     static_cast<unsigned long long>(n), reason, source ? source : "?",
+                     static_cast<unsigned long long>(at), static_cast<unsigned long long>(base),
+                     static_cast<unsigned long long>(bytes), w0, w1, w2, w3, static_cast<unsigned long>(mbi.Type),
+                     static_cast<unsigned long>(mbi.Protect), static_cast<unsigned long long>(commit_avail),
+                     in_title ? 1 : 0);
+    }
+
+    static bool is_plausible_buffer_vsharp(std::uint32_t w0, std::uint32_t w1, std::uint32_t w2, std::uint32_t w3) {
+        if ((w3 >> 30) != 0) return false;             // TYPE must be 0 (SQ_RSRC_BUF)
+        // GFX10/RDNA2 word1[30] (CACHE_SWIZZLE) and word3[27:19] (ELEMENT_SIZE / INDEX_STRIDE / ADD_TID /
+        // RESOURCE_LEVEL / LLC/MTYPE hints) may be non-zero in title descriptors and are ignored or preserved by shaders.
+        if (w2 == 0) return false;                     // active V# has num_records > 0
+        const std::uint32_t sel = w3 & 0xFFFu;
+        if (sel == 0) return false;                    // all-zero DST_SEL reads constant 0 / inline data
+        int nonzero_sels = 0;
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned s = (sel >> (3 * i)) & 7u;
+            if (s == 2 || s == 3) return false;        // reserved GFX10 DST_SEL values
+            if (s != 0) ++nonzero_sels;
+        }
+        const std::uint32_t fmt = (w3 >> 12) & 0x7Fu;
+        if (nonzero_sels < 2 && fmt == 0) return false;  // rules out small integers such as w3 = 1 while allowing scalar typed V#s
+        const std::uint64_t base = std::uint64_t(w0) | (std::uint64_t(w1 & 0xFFFFu) << 32);
+        return base >= 0x10000ull;
+    }
+
+    void resolve_vsharp_words(gabriela::TitleVaAliases& aliases, std::uint32_t* dst, std::uint32_t w0, std::uint32_t w1,
+                              std::uint32_t w2, std::uint32_t w3, const char* source, VkDeviceSize at, bool is_counter,
+                              bool heuristic_heap) {
+        const std::uint64_t base = std::uint64_t(w0) | (std::uint64_t(w1 & 0xFFFFu) << 32);
+        const std::uint32_t stride = (w1 >> 16) & 0x3FFFu;
+        const std::uint64_t bytes = std::uint64_t(w2) * (stride ? stride : 1);
+        if (!is_plausible_buffer_vsharp(w0, w1, w2, w3)) {
+            if ((w3 & 0xFFFu) != 0 && w2 != 0 && base >= 0x100000000ull && !is_gpu_reachable_va(base) &&
+                skipped_high_va_logs.load(std::memory_order_relaxed) < 16) {
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base)), &mbi, sizeof(mbi)))
+                    note_skipped_high_va(source, at, base, bytes, w0, w1, w2, w3, mbi, 0, false, "implausible-vsharp");
+            }
+            return;
+        }
+        if (is_gpu_reachable_va(base)) return;
+        std::uint64_t title_lo = 0, title_hi = 0;
+        bool in_title = aliases.title_memory(base, title_lo, title_hi);
+        // Bit 2 of each 3-bit DST_SEL lane (0x924 = X/Y/Z/W vs constant 0/1) distinguishes untyped buffer swizzles
+        // such as XYZW (0xFAC) or XYZ1 (0x3AC) from constant-only integers such as 0x1 or 0x9.
+        const bool has_xyzw_swizzle = (w3 & 0x924u) != 0;
+        const std::uint32_t fmt = (w3 >> 12) & 0x7Fu;
+        MEMORY_BASIC_INFORMATION mbi{};
+        const bool committed =
+            VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base)), &mbi, sizeof(mbi)) &&
+            mbi.State == MEM_COMMIT && mbi.Protect && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+        std::uint64_t reg_base = 0, commit_avail = 0, span_end = 0;
+        if (committed && mbi.RegionSize) {
+            reg_base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(mbi.BaseAddress));
+            if (reg_base && base >= reg_base && base - reg_base < mbi.RegionSize) {
+                commit_avail = mbi.RegionSize - (base - reg_base);
+                span_end = reg_base + mbi.RegionSize;
+                // XMemMapPhysicalPages and VirtualProtect can split one contiguous title buffer into adjacent
+                // MEM_COMMIT views (for instance 64 KiB MapViewOfFileEx slices). Walk contiguous private/mapped
+                // committed regions up to min(bytes, kTitleWindowMax) so multi-region buffers resolve cleanly.
+                const std::uint64_t need = std::min<std::uint64_t>(bytes, kTitleWindowMax);
+                std::uint64_t probe = span_end;
+                MEMORY_BASIC_INFORMATION next_mbi{};
+                while (commit_avail < need &&
+                       VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(probe)), &next_mbi,
+                                    sizeof(next_mbi)) &&
+                       next_mbi.State == MEM_COMMIT && next_mbi.Protect &&
+                       !(next_mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
+                       (next_mbi.Type == MEM_PRIVATE || next_mbi.Type == MEM_MAPPED) && next_mbi.RegionSize) {
+                    const std::uint64_t next_base =
+                        static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(next_mbi.BaseAddress));
+                    if (next_base > probe || probe - next_base >= next_mbi.RegionSize) break;
+                    const std::uint64_t step = next_mbi.RegionSize - (probe - next_base);
+                    commit_avail += step;
+                    probe += step;
+                    span_end = probe;
+                }
+            }
+        }
+        // Mirrored heaps (`custom=0x10000`) hold inline constant floats/data alongside descriptors: only rewrite or
+        // block entries whose entire declared byte span fits inside committed memory and matches buffer V# invariants.
+        if (heuristic_heap) {
+            if (!committed || !commit_avail || (!has_xyzw_swizzle && fmt == 0)) {
+                if (has_xyzw_swizzle || fmt != 0) {
+                    note_skipped_high_va(source, at, base, bytes, w0, w1, w2, w3, mbi, commit_avail, in_title,
+                                         "heuristic-uncommitted");
+                }
+                return;
+            }
+        } else if (!in_title && !has_xyzw_swizzle && (!committed || fmt == 0)) {
+            note_skipped_high_va(source, at, base, bytes, w0, w1, w2, w3, mbi, commit_avail, in_title,
+                                 "table-uncommitted-or-swizzle");
+            return;
+        }
+        const bool aliased_fit = aliases.shader_va(base, bytes) != base;
+        if (heuristic_heap && !aliased_fit && bytes > commit_avail) {
+            note_skipped_high_va(source, at, base, bytes, w0, w1, w2, w3, mbi, commit_avail, in_title,
+                                 "heuristic-span-exceeds-committed");
+            return;
+        }
+        if (committed && (mbi.Type == MEM_PRIVATE || mbi.Type == MEM_MAPPED) && (has_xyzw_swizzle || fmt != 0) &&
+            reg_base && span_end > reg_base && bytes <= commit_avail && (!in_title || title_hi - base < bytes)) {
+            aliases.add_title_memory(reg_base, span_end - reg_base);
+            in_title = aliases.title_memory(base, title_lo, title_hi);
+        }
+        if (heuristic_heap && !in_title && !aliased_fit) {
+            note_skipped_high_va(source, at, base, bytes, w0, w1, w2, w3, mbi, commit_avail, in_title,
+                                 "heuristic-not-title-mem");
+            return;
+        }
+        if (aliased_fit || !heuristic_heap || (bytes <= kTitleWindowMax && bytes <= title_hi - base)) {
+            const std::uint64_t to = aliases.resolve(base, bytes, gabriela::TitleVaAliases::table_view);
+            if (to != base && (to >> 48) == 0 && is_gpu_reachable_va(to)) {
+                dst[0] = std::uint32_t(to);
+                dst[1] = (w1 & 0xFFFF0000u) | std::uint32_t((to >> 32) & 0xFFFFu);
+                return;
+            }
+        }
+        if (in_title || !heuristic_heap) {
+            // Zero unresolvable buffer/counter V#s so GPU bounds checks cleanly drop loads/writes instead of faulting.
+            dst[0] = 0;
+            dst[1] = 0;
+            dst[2] = 0;
+            dst[3] = 0;
+            note_unresolved_va(source, is_counter ? "counter V#" : "buffer V#", base, bytes, at);
+        }
+    }
+
+    void scan_descriptor_range(VkDeviceSize start_off, VkDeviceSize end_off, const char* source,
+                               const std::uint8_t* read_view = nullptr) {
+        if (!arena.mapped || end_off <= start_off) return;
+        VkDeviceSize heap_begin = 0, heap_end = 0;
+        if (!find_cbv_heap(start_off, heap_begin, heap_end)) return;
+        const VkDeviceSize scan_end = std::min(end_off, heap_end);
+        const bool heuristic_heap = (read_view != nullptr);
+        auto& aliases = gabriela::title_va_aliases();
+        for (VkDeviceSize at = start_off; at + 16 <= scan_end; at += kDescriptorSize) {
+            auto* dst = reinterpret_cast<std::uint32_t*>(arena.mapped + at);
+            const auto* src = read_view ? reinterpret_cast<const std::uint32_t*>(read_view + (at - start_off)) : dst;
+            const std::uint32_t w0 = src[0], w1 = src[1], w2 = src[2], w3 = src[3];
+            if (w3 >> 30) continue;  // not a buffer V# (TYPE, dword 3 bits 30-31); spare 8-dword T#s and samplers
+            const bool slot0_nonzero = (w0 | w1 | w2 | w3) != 0;
+            if (slot0_nonzero) resolve_vsharp_words(aliases, dst, w0, w1, w2, w3, source, at, false, heuristic_heap);
+            if (at + kDescriptorSize <= scan_end) {
+                const std::uint32_t w4 = src[4], w5 = src[5], w6 = src[6], w7 = src[7];
+                const bool structured_counter =
+                    slot0_nonzero && ((w1 >> 16) & 0x3FFFu) != 0 && ((w5 >> 16) & 0x3FFFu) == 0;
+                if ((w4 | w5 | w6 | w7) != 0 && (w7 >> 30) == 0 && (structured_counter || heuristic_heap)) {
+                    resolve_vsharp_words(aliases, dst + 4, w4, w5, w6, w7, source, at + 16, structured_counter,
+                                         heuristic_heap);
+                }
+            }
+        }
+    }
+
+    void scan_shadow_batches(const std::vector<DescriptorShadowBatch>& batches) {
+        for (const DescriptorShadowBatch& b : batches) {
+            for (const ShadowPages::Job& job : b.jobs) {
+                const VkDeviceSize raw_begin = b.arena_offset + job.offset;
+                const VkDeviceSize raw_end = raw_begin + job.bytes;
+                VkDeviceSize heap_begin = 0, heap_end = 0;
+                if (!find_cbv_heap(raw_begin, heap_begin, heap_end)) continue;
+                const VkDeviceSize rel_begin = ((raw_begin - heap_begin) / kDescriptorSize) * kDescriptorSize;
+                const VkDeviceSize scan_begin = heap_begin + rel_begin;
+                const VkDeviceSize clipped_end = std::min(heap_end, raw_end);
+                if (clipped_end <= scan_begin) continue;
+                const VkDeviceSize rel_end =
+                    ((clipped_end - heap_begin + kDescriptorSize - 1) / kDescriptorSize) * kDescriptorSize;
+                const VkDeviceSize scan_end = std::min(heap_end, heap_begin + rel_end);
+                const std::uint8_t* read_view =
+                    (scan_begin >= b.arena_offset && scan_end <= b.arena_offset + b.shadow_size)
+                        ? b.pages + (scan_begin - b.arena_offset)
+                        : nullptr;
+                scan_descriptor_range(scan_begin, scan_end, "descriptor-shadow", read_view);
+            }
+        }
+    }
 
     // The buffer V#s of the table at `table_va` whose base is in the title's own memory get the address of a copy,
     // written in place: the title wrote them itself (or copied them), so no Create*View saw them. Images (T#s) and
     // null slots are skipped; so is a V# already in the arena, so a rewritten one is left alone next time.
     void scan_title_table(std::uint64_t table_va, std::uint32_t descriptors, bool first) {
         if (first) refresh_descriptor_shadows();
-        VkDeviceSize end = 0;
-        {
-            std::lock_guard lock(cbv_heap_mutex);
-            auto it = cbv_heaps.upper_bound(table_va);
-            if (it == cbv_heaps.begin()) return;
-            --it;
-            if (table_va >= it->second) return;
-            end = std::min<VkDeviceSize>(
-                it->second, table_va + VkDeviceSize(std::min<std::uint32_t>(descriptors, kTableScanDescriptors)) *
-                                           kDescriptorSize);
-        }
+        VkDeviceSize heap_begin = 0, heap_end = 0;
+        if (!find_cbv_heap(table_va, heap_begin, heap_end)) return;
+        const VkDeviceSize end = std::min<VkDeviceSize>(
+            heap_end, table_va + VkDeviceSize(std::min<std::uint32_t>(descriptors, kTableScanDescriptors)) *
+                                     kDescriptorSize);
         auto& aliases = gabriela::title_va_aliases();
         // Slots the title wrote in its own backing of this heap, if it gave the heap one.
         aliases.pull_descriptors(arena.mapped + table_va, std::size_t(end - table_va));
@@ -1319,19 +1606,7 @@ struct DeviceState {
                 }
             }
         }
-        for (VkDeviceSize at = table_va; at + 16 <= end; at += kDescriptorSize) {
-            auto* w = reinterpret_cast<std::uint32_t*>(arena.mapped + at);
-            const std::uint32_t w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
-            if (!(w0 | w1 | w2 | w3) || (w3 >> 30)) continue;  // null, or not a buffer V# (TYPE, dword 3 bits 30-31)
-            const std::uint64_t base = std::uint64_t(w0) | (std::uint64_t(w1 & 0xFFFFu) << 32);
-            if (base < arena.size) continue;
-            const std::uint32_t stride = (w1 >> 16) & 0x3FFFu;
-            const std::uint64_t to =
-                aliases.resolve(base, std::uint64_t(w2) * (stride ? stride : 1), gabriela::TitleVaAliases::table_view);
-            if (to == base || (to >> 48)) continue;
-            w[0] = std::uint32_t(to);
-            w[1] = (w1 & 0xFFFF0000u) | std::uint32_t((to >> 32) & 0xFFFFu);
-        }
+        scan_descriptor_range(table_va, end, "descriptor-table");
     }
 
     // WriteToSubresource/ReadFromSubresource without host image copy: one staging copy at a time, submitted to
@@ -2105,13 +2380,20 @@ struct DeviceState {
     // memory came from.
     VkDeviceMemory allocate(const VkMemoryRequirements& requirements, VkMemoryPropertyFlags required,
                             VkMemoryPropertyFlags preferred, VkMemoryPropertyFlags* chosen = nullptr,
-                            bool device_address = false, std::uint32_t* chosen_type = nullptr) const {
+                            bool device_address = false, std::uint32_t* chosen_type = nullptr,
+                            VkImage dedicated_image = VK_NULL_HANDLE) const {
         VkMemoryAllocateFlagsInfo flags_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
         flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+        dedicated.image = dedicated_image;
         for (const std::uint32_t i :
              gabriela::memory_type_order(memory, requirements.memoryTypeBits, required, preferred, requirements.size)) {
             VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
             if (device_address) allocate.pNext = &flags_info;
+            if (dedicated_image != VK_NULL_HANDLE) {
+                dedicated.pNext = allocate.pNext;
+                allocate.pNext = &dedicated;
+            }
             allocate.allocationSize = requirements.size;
             allocate.memoryTypeIndex = i;
             VkDeviceMemory out = VK_NULL_HANDLE;
@@ -2524,6 +2806,8 @@ public:
             std::lock_guard lock(device_.mapped_texture_mutex);
             device_.mapped_textures.erase(this);
         }
+        if (has_non_arena_gpu_va_) device_.unregister_non_arena_gpu_va(non_arena_gpu_va_);
+        if (has_non_arena_gpu_va48_) device_.unregister_non_arena_gpu_va(non_arena_gpu_va48_);
         if (aliased_) gabriela::title_va_aliases().remove(va_, title_alias_);
         if (accel_) {
             device_.context->unregister_acceleration_structure(gpu_va_);
@@ -2547,7 +2831,10 @@ public:
             memory_ = VK_NULL_HANDLE;
         }
         if (in_arena_) device_.arena_release(arena_offset_, desc_.Width, DeviceState::arena_buffer);
-        if (image_ && !sparse_image_)
+        if (pooled_image_)
+            device_.context->defer_destroy(gabriela::DeferredDeletionQueue::Kind::pooled_title_image,
+                                           pooled_image_.release());
+        else if (image_ && !sparse_image_)
             device_.context->defer_destroy(gabriela::DeferredDeletionQueue::Kind::image, image_);
         if (buffer_) device_.context->defer_destroy(gabriela::DeferredDeletionQueue::Kind::buffer, buffer_);
         if (memory_) device_.context->defer_destroy(gabriela::DeferredDeletionQueue::Kind::device_memory, memory_);
@@ -2660,6 +2947,7 @@ public:
             VkBufferDeviceAddressInfo address{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
             address.buffer = buffer_;
             va_ = vk.vkGetBufferDeviceAddress(device_.info.device, &address) - device_.arena.address;
+            note_non_arena_gpu_va(va_, desc_.Width);
             device_.log_va(heap_.Type == D3D12_HEAP_TYPE_READBACK ? "readback buffer" : "upload buffer", va_,
                            desc_.Width);
         }
@@ -2821,8 +3109,27 @@ public:
         binding.va = va_;
         device_.context->add_resource(id(), binding);
         // Shaders reach the imported pages by their device address (src/title_va_alias.h).
-        if (buffer_va_) alias_title_va(buffer_va_ - device_.arena.address);
+        if (buffer_va_) {
+            const std::uint64_t shader_va = buffer_va_ - device_.arena.address;
+            alias_title_va(shader_va);
+            note_non_arena_gpu_va(shader_va, desc_.Width);
+        }
         return S_OK;
+    }
+
+    void note_non_arena_gpu_va(std::uint64_t shader_va, std::uint64_t size) {
+        if (!shader_va || shader_va < device_.arena.size) return;
+        device_.register_non_arena_gpu_va(shader_va, size);
+        non_arena_gpu_va_ = shader_va;
+        has_non_arena_gpu_va_ = true;
+        if ((shader_va >> 48) != 0) {
+            const std::uint64_t va48 = shader_va & 0xFFFFFFFFFFFFull;
+            if (va48 >= device_.arena.size) {
+                device_.register_non_arena_gpu_va(va48, size);
+                non_arena_gpu_va48_ = va48;
+                has_non_arena_gpu_va48_ = true;
+            }
+        }
     }
 
     // Registers [va_, va_ + width) as reached by shaders at `shader_va` (src/title_va_alias.h): the root views and
@@ -2923,7 +3230,11 @@ public:
         binding.va = va_;
         device_.context->add_resource(id(), binding);
         device_.add_shadow(std::move(tracker));
-        if (buffer_va_) alias_title_va(buffer_va_ - device_.arena.address);
+        if (buffer_va_) {
+            const std::uint64_t shader_va = buffer_va_ - device_.arena.address;
+            alias_title_va(shader_va);
+            note_non_arena_gpu_va(shader_va, desc_.Width);
+        }
         return S_OK;
     }
 
@@ -2945,6 +3256,7 @@ public:
         VkBufferDeviceAddressInfo address{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
         address.buffer = sparse->buffer;
         va_ = vk.vkGetBufferDeviceAddress(device_.info.device, &address) - device_.arena.address;
+        note_non_arena_gpu_va(va_, sparse->tile_count * tile_bytes);
         gabriela::ResourceBinding binding{};
         binding.buffer = sparse->buffer;
         binding.size = desc_.Width;
@@ -3080,11 +3392,43 @@ public:
             }
             return E_OUTOFMEMORY;
         }
+        static const bool pool_images = [] {
+            char text[4] = {};
+            size_t length = 0;
+            return !(getenv_s(&length, text, "GABRIELA_TITLE_IMAGE_POOL") == 0 && length > 1 && text[0] == '0');
+        }();
+        const bool eligible_for_pool =
+            pool_images && info.tiling == VK_IMAGE_TILING_OPTIMAL && !sparse_image_ &&
+            !(desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) &&
+            device_.bound_image_requirements != nullptr;
         VkMemoryRequirements requirements{};
-        vk.vkGetImageMemoryRequirements(device_.info.device, image_, &requirements);
-        memory_ = device_.allocate(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory_flags_);
-        if (!memory_ || vk.vkBindImageMemory(device_.info.device, image_, memory_, 0) != VK_SUCCESS)
-            return E_OUTOFMEMORY;
+        VkMemoryDedicatedRequirements dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+        if (eligible_for_pool) {
+            VkImageMemoryRequirementsInfo2 query{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2};
+            query.image = image_;
+            VkMemoryRequirements2 result{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dedicated};
+            device_.bound_image_requirements(device_.info.device, &query, &result);
+            requirements = result.memoryRequirements;
+            if (!dedicated.requiresDedicatedAllocation) {
+                pooled_image_ = device_.title_image_pool.bind(
+                    device_.info.device, image_, requirements, vk.vkBindImageMemory, vk.vkDestroyImage, vk.vkFreeMemory,
+                    [&](VkDeviceSize size, std::uint32_t& page_type) {
+                        auto page = requirements;
+                        page.size = size;
+                        return device_.allocate(page, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, nullptr, false,
+                                                &page_type);
+                    });
+                if (pooled_image_) memory_flags_ = device_.memory.memoryTypes[pooled_image_->page->type].propertyFlags;
+            }
+        } else {
+            vk.vkGetImageMemoryRequirements(device_.info.device, image_, &requirements);
+        }
+        if (!pooled_image_) {
+            memory_ = device_.allocate(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory_flags_, false,
+                                       nullptr, dedicated.requiresDedicatedAllocation ? image_ : VK_NULL_HANDLE);
+            if (!memory_ || vk.vkBindImageMemory(device_.info.device, image_, memory_, 0) != VK_SUCCESS)
+                return E_OUTOFMEMORY;
+        }
 
         gabriela::ResourceBinding binding{};
         binding.image = image_;
@@ -3645,6 +3989,7 @@ private:
     D3D12_HEAP_PROPERTIES heap_;
     D3D12_HEAP_FLAGS heap_flags_;
     VkImage image_ = VK_NULL_HANDLE;
+    std::unique_ptr<gabriela::PooledTitleImage> pooled_image_;
     VkBuffer buffer_ = VK_NULL_HANDLE;
     VkDeviceMemory memory_ = VK_NULL_HANDLE;
     VkMemoryPropertyFlags memory_flags_ = 0;
@@ -3725,6 +4070,10 @@ private:
     std::uint8_t* shadow_ = nullptr;  // create_shadow_buffer: memory_ mapped, in DeviceState::shadows
     bool aliased_ = false;            // va_ is in gabriela::title_va_aliases(), reached at title_alias_
     std::uint64_t title_alias_ = 0;
+    bool has_non_arena_gpu_va_ = false;
+    bool has_non_arena_gpu_va48_ = false;
+    std::uint64_t non_arena_gpu_va_ = 0;
+    std::uint64_t non_arena_gpu_va48_ = 0;
     bool reserved_ = false;
     bool sparse_image_ = false;
     bool placed_ = false;
@@ -4476,6 +4825,7 @@ public:
 
     bool compute() const { return registered_ && !is_graphics_; }
     bool graphics() const { return registered_ && is_graphics_; }
+    bool mesh_compute() const { return registered_ && is_graphics_ && graphics_.mesh_compute; }
     const std::vector<gabriela::SubgroupRequest>& subgroup_requests() const { return subgroup_requests_; }
 
     // A VS (+ GS) (+ PS) pipeline for dynamic rendering. Vertex input comes from the input layout matched to the
@@ -4712,7 +5062,6 @@ public:
         // file or generated from the layout). The graphics pipeline takes the same stages as an ordinary one (VS +
         // PS); the compute pipeline is built separately below and driven through the graphics pipeline's layout.
         const bool mesh_compute = mesh && stages[0].entry && stages[0].entry->has_mesh_compute();
-        std::vector<std::uint32_t> mesh_vs_words;
         VkShaderModule mesh_vs_module = VK_NULL_HANDLE;
         const gabriela::ShaderEntry* mesh_vs_entry = mesh_compute ? stages[0].entry : nullptr;
         if (mesh_compute) {
@@ -4723,17 +5072,6 @@ public:
             if (device_.info.max_push_constants_size &&
                 device_.info.max_push_constants_size < layout.push_constant_bytes)
                 return E_NOTIMPL;
-            mesh_vs_words = library->mesh_vs_spirv(*mesh_vs_entry);
-            if (mesh_vs_words.empty()) {
-                std::fprintf(stderr, "[rt] d3d12: %s is a --mesh-compute entry but the vertex shader could not be built\n",
-                             mesh_vs_entry->name.c_str());
-                return E_INVALIDARG;
-            }
-            VkShaderModuleCreateInfo vs_module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-            vs_module_info.codeSize = mesh_vs_words.size() * 4;
-            vs_module_info.pCode = mesh_vs_words.data();
-            if (vk.vkCreateShaderModule(dev, &vs_module_info, nullptr, &mesh_vs_module) != VK_SUCCESS) return E_FAIL;
-            modules_.push_back(mesh_vs_module);
             // The vertex stage: the mesh_vs module, whose words come from the library, not from the bytecode. Its
             // entry is the MS entry, so the recipe still names it for diagnostics.
             stages[0].bit = VK_SHADER_STAGE_VERTEX_BIT;
@@ -4747,7 +5085,11 @@ public:
         Stage& ps_stage = stages[2];
         const bool link_halves = !mesh_compute && vs_stage.entry && ps_stage.entry && !gs_stage.entry &&
                                  !ps_stage.entry->f16_halves.empty();
-        const bool defer_modules = lazy_pso && !rect_list && !depth24_fragment && !link_halves && !mesh_compute;
+        const bool defer_modules = lazy_pso && !rect_list && !depth24_fragment && !link_halves;
+        if (mesh_compute && !defer_modules) {
+            mesh_vs_module = create_mesh_vs_module(*mesh_vs_entry);
+            if (!mesh_vs_module) return E_INVALIDARG;
+        }
         if (!defer_modules) {
             for (auto& stage : stages) {
                 if (!stage.entry) continue;
@@ -4787,9 +5129,10 @@ public:
         for (Stage& stage : stages) {
             if (!stage.entry) continue;
             if (mesh_compute && stage.bit == VK_SHADER_STAGE_VERTEX_BIT) {
-                // The vertex stage of a --mesh-compute PSO is the library's mesh_vs module (built above), not the
-                // entry's own translation: the graphics_modules cache is keyed on the entry and would hand the
+                // The vertex stage of a --mesh-compute PSO is the library's mesh_vs module (built above or deferred),
+                // not the entry's own translation: the graphics_modules cache is keyed on the entry and would hand the
                 // compute pipeline the vertex shader, so this module is kept apart.
+                if (defer_modules) recipe_.deferred_modules[stage_infos.size()] = stage.entry;
                 VkPipelineShaderStageCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
                 info.stage = VK_SHADER_STAGE_VERTEX_BIT;
                 info.module = mesh_vs_module;
@@ -5158,34 +5501,15 @@ public:
         recipe_.mesh = mesh;
         recipe_.mesh_compute = mesh_compute;
         if (mesh_compute) {
-            // The GLCompute pipeline for this --mesh-compute entry: the same layout, the entry's own module (the
-            // translator's --mesh-compute output). It is destroyed with this PSO.
-            std::vector<std::uint32_t> compute_words = library->spirv(*mesh_vs_entry);
-            VkShaderModule compute_module = VK_NULL_HANDLE;
-            VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-            ci.codeSize = compute_words.size() * 4;
-            ci.pCode = compute_words.data();
-            if (compute_words.empty() ||
-                vk.vkCreateShaderModule(dev, &ci, nullptr, &compute_module) != VK_SUCCESS)
-                return E_FAIL;
-            modules_.push_back(compute_module);
-            VkPipelineShaderStageCreateInfo compute_stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-            compute_stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-            compute_stage.module = compute_module;
-            compute_stage.pName = "main";
-            const gabriela::SubgroupRequest compute_request =
-                gabriela::decide_subgroup_size(*mesh_vs_entry, device_.info.subgroup);
-            VkPipelineShaderStageRequiredSubgroupSizeCreateInfo compute_required{};
-            gabriela::apply_subgroup_request(compute_request, compute_required, compute_stage);
-            VkComputePipelineCreateInfo pipeline_info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-            pipeline_info.stage = compute_stage;
-            pipeline_info.layout = graphics_.layout;
-            if (vk.vkCreateComputePipelines(dev, device_.pipeline_cache(), 1, &pipeline_info, nullptr,
-                                           &graphics_.mesh_compute_pipeline) != VK_SUCCESS)
-                return E_FAIL;
+            mesh_compute_entry_ = mesh_vs_entry;
             graphics_.mesh_compute = true;
             graphics_.mesh_compute_slot_bytes = mesh_vs_entry->mesh_compute.slot_bytes;
             graphics_.mesh_compute_max_primitives = mesh_vs_entry->mesh_compute.max_primitives;
+            if (!defer_modules) {
+                if (!build_mesh_compute(false)) return E_FAIL;
+            } else {
+                graphics_.mesh_compute_build = [this]() { return build_mesh_compute(true); };
+            }
         }
         recipe_.diag_vs = stages[0].entry ? stages[0].entry->name : "";
         recipe_.diag_ps = stages[2].entry ? stages[2].entry->name : "";
@@ -5200,6 +5524,8 @@ public:
         recipe_.conservative = r.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
         recipe_.multisample = multisample;
         graphics_.samples = samples;
+        graphics_.diag_vs = recipe_.diag_vs;
+        graphics_.diag_ps = recipe_.diag_ps;
         recipe_.sample_mask = sample_mask;
         recipe_.depth = depth;
         recipe_.blends = std::move(blends);
@@ -5314,6 +5640,7 @@ public:
         if (!lazy_pso) {
             if (!build_compute()) return E_FAIL;
         }
+        pipeline_.diag_name = entry->name;
         pipeline_.build = [this]() { return build_compute(); };
 
         // The code base: shaders read constant tables embedded in their own program through s_getpc_b64. The
@@ -5383,6 +5710,11 @@ private:
             if (stage.module) continue;
             if (i >= std::size(recipe_.deferred_modules) || !recipe_.deferred_modules[i]) return VK_NULL_HANDLE;
             const auto& entry = *recipe_.deferred_modules[i];
+            if (recipe_.mesh_compute && i == 0) {
+                stage.module = create_mesh_vs_module(entry);
+                if (!stage.module) return VK_NULL_HANDLE;
+                continue;
+            }
             DeviceState::GraphicsModule shader;
             std::vector<std::uint32_t> words;
             if (FAILED(device_.graphics_source(entry, shader, words)) || !supports_inner_coverage(shader, stage.stage) ||
@@ -5530,14 +5862,71 @@ private:
         static std::atomic<std::uint64_t> lazy_cs_count{0};
         const std::uint64_t n = lazy_cs_count.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n <= 10 || (n % 50) == 0) {
-            std::fprintf(stderr, "[rt] diag: lazy compute PSO compiled #%llu\n", static_cast<unsigned long long>(n));
+            std::fprintf(stderr, "[rt] diag: lazy compute PSO compiled #%llu (%s)\n",
+                         static_cast<unsigned long long>(n), compute_entry_ ? compute_entry_->name.c_str() : "");
         }
         return pipeline_.pipeline;
+    }
+
+    VkShaderModule create_mesh_vs_module(const gabriela::ShaderEntry& entry) {
+        const std::vector<std::uint32_t> mesh_vs_words = device_.shader_library.mesh_vs_spirv(entry);
+        if (mesh_vs_words.empty()) {
+            std::fprintf(stderr, "[rt] d3d12: %s is a --mesh-compute entry but the vertex shader could not be built\n",
+                         entry.name.c_str());
+            return VK_NULL_HANDLE;
+        }
+        VkShaderModuleCreateInfo vs_module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        vs_module_info.codeSize = mesh_vs_words.size() * 4;
+        vs_module_info.pCode = mesh_vs_words.data();
+        VkShaderModule mod = VK_NULL_HANDLE;
+        if (device_.context->vk.vkCreateShaderModule(device_.info.device, &vs_module_info, nullptr, &mod) != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+        modules_.push_back(mod);
+        return mod;
+    }
+
+    VkPipeline build_mesh_compute(bool lazy) {
+        std::lock_guard lock(variants_mutex_);
+        if (graphics_.mesh_compute_pipeline) return graphics_.mesh_compute_pipeline;
+        if (!mesh_compute_entry_) return VK_NULL_HANDLE;
+        const auto& vk = device_.context->vk;
+        const VkDevice dev = device_.info.device;
+        const std::vector<std::uint32_t> compute_words = device_.shader_library.spirv(*mesh_compute_entry_);
+        VkShaderModule compute_module = VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        ci.codeSize = compute_words.size() * 4;
+        ci.pCode = compute_words.data();
+        if (compute_words.empty() || vk.vkCreateShaderModule(dev, &ci, nullptr, &compute_module) != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+        modules_.push_back(compute_module);
+        VkPipelineShaderStageCreateInfo compute_stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        compute_stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        compute_stage.module = compute_module;
+        compute_stage.pName = "main";
+        const gabriela::SubgroupRequest compute_request =
+            gabriela::decide_subgroup_size(*mesh_compute_entry_, device_.info.subgroup);
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo compute_required{};
+        gabriela::apply_subgroup_request(compute_request, compute_required, compute_stage);
+        VkComputePipelineCreateInfo pipeline_info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pipeline_info.stage = compute_stage;
+        pipeline_info.layout = graphics_.layout;
+        if (vk.vkCreateComputePipelines(dev, device_.pipeline_cache(), 1, &pipeline_info, nullptr,
+                                        &graphics_.mesh_compute_pipeline) != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+        static std::atomic<std::uint64_t> mc_count{0};
+        const std::uint64_t n = mc_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 10 || (n % 50) == 0) {
+            std::fprintf(stderr, "[rt] diag: %s mesh_compute PSO compiled #%llu (%s)\n",
+                         lazy ? "lazy" : "eager", static_cast<unsigned long long>(n),
+                         mesh_compute_entry_->name.c_str());
+        }
+        return graphics_.mesh_compute_pipeline;
     }
 
     DeviceState& device_;
     gabriela::ComputePipeline pipeline_;
     const gabriela::ShaderEntry* compute_entry_ = nullptr;
+    const gabriela::ShaderEntry* mesh_compute_entry_ = nullptr;
     VkPipelineShaderStageCreateInfo compute_stage_{};
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo compute_required_size_{};
     gabriela::GraphicsPipeline graphics_;
@@ -6394,6 +6783,10 @@ public:
                          : sysmem             ? "system memory (GABRIELA_UPLOAD_SYSMEM)"
                                               : "system memory (no Resizable BAR)");
         }
+        for (const char* name : {"vkGetImageMemoryRequirements2", "vkGetImageMemoryRequirements2KHR"})
+            if (!state_.bound_image_requirements)
+                state_.bound_image_requirements =
+                    reinterpret_cast<PFN_vkGetImageMemoryRequirements2>(get_device(info.device, name));
         for (const char* name : {"vkGetDeviceImageMemoryRequirements", "vkGetDeviceImageMemoryRequirementsKHR"})
             if (!state_.image_requirements)
                 state_.image_requirements =
@@ -6453,6 +6846,7 @@ public:
                                                                       info.buffer_device_address);
         state_.context->set_before_execute([this](std::span<const gabriela::CommandList* const> lists,
                                                   gabriela::VulkanContext::SubmitPrefix& prefix) {
+            state_.refresh_descriptor_shadows();
             state_.refresh_shadows();
             return prepare_mapped_uploads(lists, prefix);
         });
@@ -6463,7 +6857,12 @@ public:
             ShadowPagesPtr tracker = make_shadow_pages(static_cast<const std::uint8_t*>(custom_src),
                                                        static_cast<std::uint8_t*>(real_dst), size);
             tracker->refresh();
+            std::vector<DeviceState::DescriptorShadowBatch> initial;
+            DeviceState::DescriptorShadowBatch batch;
+            std::lock_guard refresh_lock(s_mirror_state->descriptor_refresh_mutex);
+            if (s_mirror_state->make_shadow_batch(tracker.get(), batch)) initial.push_back(std::move(batch));
             s_mirror_state->add_descriptor_shadow(std::move(tracker));
+            if (!initial.empty()) s_mirror_state->scan_shadow_batches(initial);
         });
         state_.context->set_title_buffer_fallback(
             [this](std::uint64_t va, std::uint64_t& size, VkBuffer& buffer, VkDeviceSize& offset, bool input) {
@@ -6596,6 +6995,7 @@ public:
             if (family.queueFlags & VK_QUEUE_COMPUTE_BIT)
                 state_.context->set_occlusion_resolve_memory(state_.memory);
         }
+        state_.context->configure_hang_diag(state_.memory, state_.info.buffer_marker, state_.info.device_fault);
 
         if (info.debug_utils) {
             gabriela::DebugLabelFunctions labels;
@@ -6913,6 +7313,7 @@ public:
     bool upload_in_vram() const { return state_.upload_in_vram; }
     gabriela::VulkanContext& context() { return *state_.context; }
     const gabriela::BindlessSet* bindless() const { return state_.bindless.get(); }
+    DeviceState& state() { return state_; }
     const DeviceState& state() const { return state_; }
     IUnknown* holder() { return identity(); }
     bool bind_sampler(const gabriela::gfx10::SamplerWords& words) { return state_.bind_sampler(words); }
@@ -7361,15 +7762,18 @@ public:
                              unsigned(root_signature != nullptr), types.c_str());
             }
         }
+        if (terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH && desc->NumArgumentDescs != 1)
+            return E_NOTIMPL;  // replay consumes only the dimensions, starting at the first DWORD
         const bool mesh_as_dispatch = terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH && !state_.info.mesh_shader;
         switch (terminal) {
         case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW: kind = gabriela::IndirectKind::draw; break;
         case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED: kind = gabriela::IndirectKind::draw_indexed; break;
         case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH: kind = gabriela::IndirectKind::dispatch; break;
         case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH:
-            // When the GPU lacks VK_EXT_mesh_shader (e.g. RDNA1 or --mesh-compute), allow the signature as dispatch
-            // so title startup does not abort before frame-pool initialization.
-            kind = mesh_as_dispatch ? gabriela::IndirectKind::dispatch : gabriela::IndirectKind::dispatch_mesh;
+            // When the GPU lacks VK_EXT_mesh_shader (e.g. RDNA1 or --mesh-compute), replay the mesh arguments
+            // through the --mesh-compute compute+vertex pipeline pair instead of aborting startup.
+            kind = mesh_as_dispatch ? gabriela::IndirectKind::dispatch_mesh_compute
+                                    : gabriela::IndirectKind::dispatch_mesh;
             break;
         default: return E_NOTIMPL;
         }
@@ -10726,6 +11130,11 @@ std::uintptr_t graphics_pipeline_id(ID3D12PipelineState* pipeline) {
     return p && p->graphics() ? p->id() : 0;
 }
 
+bool graphics_pipeline_is_mesh_compute(ID3D12PipelineState* pipeline) {
+    const PipelineState* p = PipelineState::from<PipelineState>(pipeline);
+    return p && p->mesh_compute();
+}
+
 const std::vector<gabriela::SubgroupRequest>* pipeline_subgroup_requests(ID3D12PipelineState* pipeline) {
     const PipelineState* p = PipelineState::from<PipelineState>(pipeline);
     return p && (p->compute() || p->graphics()) ? &p->subgroup_requests() : nullptr;
@@ -10893,13 +11302,51 @@ std::uint64_t device_arena_size(ID3D12Device* device) {
 }
 
 namespace {
-const gabriela::BindlessSet* bindless_of(ID3D12Device* device) {
+Device* vulkan_device_from(IUnknown* device) {
     if (!device) return nullptr;
     ID3D12Device* real = rt::d3d12_xs::device_proxy_real_device(device);
-    const Device* d = Device::from<Device>(real ? real : device);
+    return Device::from<Device>(real ? static_cast<IUnknown*>(real) : device);
+}
+
+const gabriela::BindlessSet* bindless_of(ID3D12Device* device) {
+    const Device* d = vulkan_device_from(device);
     return d ? d->bindless() : nullptr;
 }
 } // namespace
+
+bool resolve_shader_root_va(IUnknown* device, std::uint64_t& va, std::uint64_t bytes) {
+    auto resolve_fallback = [&] {
+        va = gabriela::title_va_aliases().resolve(va, bytes, gabriela::TitleVaAliases::root_view);
+        return true;
+    };
+    Device* d = vulkan_device_from(device);
+    if (!d || !d->state().arena.size) return resolve_fallback();
+    DeviceState& state = d->state();
+    if (state.is_gpu_reachable_va(va)) return true;
+    const std::uint64_t raw = va;
+    const std::uint64_t resolved =
+        gabriela::title_va_aliases().resolve(raw, bytes, gabriela::TitleVaAliases::root_view);
+    if (resolved != raw && state.is_gpu_reachable_va(resolved)) {
+        va = resolved;
+        return true;
+    }
+    state.note_unresolved_va("root-view", "root VA", raw, bytes);
+    va = 0;
+    return false;
+}
+
+void scan_direct_descriptor_heap(IUnknown* device, D3D12_GPU_VIRTUAL_ADDRESS heap_va) {
+    Device* d = vulkan_device_from(device);
+    if (!d || !heap_va || !d->state().arena.mapped) return;
+    DeviceState& state = d->state();
+    VkDeviceSize heap_begin = 0, heap_end = 0;
+    if (!state.find_cbv_heap(heap_va, heap_begin, heap_end)) return;
+    if (state.is_heap_covered_by_descriptor_shadow(heap_begin, heap_end)) {
+        state.refresh_descriptor_shadows();
+        return;
+    }
+    state.scan_descriptor_range(heap_va, heap_end, "direct-heap");
+}
 
 VkDescriptorSet bindless_set(ID3D12Device* device) {
     const gabriela::BindlessSet* set = bindless_of(device);
@@ -11791,6 +12238,19 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
         }
     }
 
+    VkPhysicalDeviceFaultFeaturesEXT fault_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+    if (has_device_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME) && vkGetPhysicalDeviceFeatures2) {
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fault_features};
+        vkGetPhysicalDeviceFeatures2(info.physical, &query);
+        if (fault_features.deviceFault) {
+            fault_features.deviceFaultVendorBinary = VK_FALSE;
+            fault_features.pNext = *v13.next();
+            *v13.next() = &fault_features;
+            info.device_fault = true;
+        }
+    }
+    info.buffer_marker = has_device_extension(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+
     VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &enable12};
     device_info.queueCreateInfoCount = std::uint32_t(queue_infos.size());
     device_info.pQueueCreateInfos = queue_infos.data();
@@ -11830,6 +12290,8 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     info.swapchain_colorspace = info.presentation && swapchain_colorspace_enabled;
     if (info.custom_border_color) device_extensions.push_back(custom_border_name);
     if (info.host_pointer_alignment) device_extensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    if (info.buffer_marker) device_extensions.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+    if (info.device_fault) device_extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
     device_info.enabledExtensionCount = std::uint32_t(device_extensions.size());
     device_info.ppEnabledExtensionNames = device_extensions.empty() ? nullptr : device_extensions.data();
     if (vkCreateDevice(info.physical, &device_info, nullptr, &owned.device) != VK_SUCCESS)

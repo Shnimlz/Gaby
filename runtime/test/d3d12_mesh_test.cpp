@@ -320,13 +320,65 @@ int main(int argc, char** argv) {
         bad = mesh_stream;
         bad.add(AsSubobject{.inner = vs});
         EXPECT(create(device.p, bad, refused) == E_NOTIMPL && !refused.p);
-        if (marker) {
+        // Xbox slot 86 uses Xbox subobject IDs (AS=23, MS=24, options/limits=25..29, DS2/RS1/RS2=100..102).
+        {
             using CreateXboxPipeline = HRESULT(WINAPI*)(ID3D12Device*, const D3D12_PIPELINE_STATE_STREAM_DESC*,
                                                          const IID*, void**);
             const auto create_xbox = reinterpret_cast<CreateXboxPipeline>(slot(device.p, 86));
-            const auto desc = bad.desc();
-            EXPECT(create_xbox(device.p, &desc, &__uuidof(ID3D12PipelineState),
-                               reinterpret_cast<void**>(&refused.p)) == E_NOTIMPL && !refused.p);
+            struct XboxOptions32 {
+                UINT words[8];
+            };
+            struct XboxOptions24 {
+                UINT words[6];
+            };
+            struct XboxLimits60 {
+                UINT words[15];
+            };
+            struct XboxTess12 {
+                UINT words[3];
+            };
+            struct alignas(void*) RawDs2 {
+                UINT type = 100;
+                D3D12_DEPTH_STENCIL_DESC2 inner{};
+            };
+            struct alignas(void*) RawRs2 {
+                UINT type = 102;
+                D3D12_RASTERIZER_DESC2 inner{};
+            };
+            D3D12_DEPTH_STENCIL_DESC2 ds2{};
+            ds2.DepthEnable = FALSE;
+            ds2.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+            ds2.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+            D3D12_RASTERIZER_DESC2 rs2{};
+            rs2.FillMode = D3D12_FILL_MODE_SOLID;
+            rs2.CullMode = D3D12_CULL_MODE_NONE;
+            rs2.DepthClipEnable = TRUE;
+            Stream xbox_ok;
+            xbox_ok.add(RootSubobject{.inner = root.p})
+                .add(Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE(24), D3D12_SHADER_BYTECODE>{.inner = ms})
+                .add(PsSubobject{.inner = ps})
+                .add(TargetsSubobject{.inner = one_target()})
+                .add(Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT>{
+                    .inner = static_cast<DXGI_FORMAT>(118)})
+                .add(RawDs2{.inner = ds2})
+                .add(RawRs2{.inner = rs2})
+                .add(Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE(25), XboxOptions32>{})
+                .add(Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE(26), XboxOptions24>{})
+                .add(Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE(27), XboxLimits60>{})
+                .add(Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE(28), XboxTess12>{})
+                .add(Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE(29), XboxOptions24>{});
+            Ref<ID3D12PipelineState> xbox_pso;
+            const auto ok_desc = xbox_ok.desc();
+            EXPECT(create_xbox(device.p, &ok_desc, &__uuidof(ID3D12PipelineState),
+                               reinterpret_cast<void**>(&xbox_pso.p)) == S_OK &&
+                   xbox_pso.p);
+
+            Stream xbox_as = xbox_ok;
+            xbox_as.add(Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE(23), D3D12_SHADER_BYTECODE>{.inner = vs});
+            const auto as_desc = xbox_as.desc();
+            EXPECT(create_xbox(device.p, &as_desc, &__uuidof(ID3D12PipelineState),
+                               reinterpret_cast<void**>(&refused.p)) == E_NOTIMPL &&
+                   !refused.p);
         }
         bad = mesh_stream;
         D3D12_DEPTH_STENCIL_DESC1 bounds{};
@@ -537,6 +589,15 @@ int main(int argc, char** argv) {
             queue->ExecuteCommandLists(1, lists);
             EXPECT(rt::d3d12::last_execute_result(queue.p) == gabriela::ReplayResult::invalid_draw);
         }
+        if (marker) {
+            // The first recording error precedes the mesh call that enables the list's Close trace.
+            EXPECT(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.p, mesh_pso.p)));
+            list->SetGraphicsRootSignature(root.p);
+            list->RSSetViewports(1, &viewport);
+            list->CopyTextureRegion(nullptr, 0, 0, 0, nullptr, nullptr);
+            list6->DispatchMesh(1, 1, 1);
+            EXPECT(list->Close() == E_INVALIDARG);
+        }
         // A grid beyond D3D12's limits (65535 per count, 2^22 groups) is a recording error.
         EXPECT(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.p, mesh_pso.p)));
         list->SetGraphicsRootSignature(root.p);
@@ -549,47 +610,172 @@ int main(int argc, char** argv) {
         list6->DispatchMesh(4096, 1025, 1);
         EXPECT(list->Close() == E_INVALIDARG);
         // A DISPATCH_MESH command signature (D3D12_DISPATCH_MESH_ARGUMENTS, 12 bytes) is created; a stride below its
-        // 12 bytes is refused. Native mesh currently records nothing. The compute fallback instead rejects
-        // the list when it tries to use the graphics mesh pipeline as an ordinary compute pipeline.
-        if (!mesh_compute || marker) {
+        // 12 bytes is refused. Native mesh currently records nothing. Under --mesh-compute / RDNA1, ExecuteIndirect
+        // replays through the compute + mesh_vs pipeline pair, including GPU count buffer gating.
+        {
             const D3D12_INDIRECT_ARGUMENT_DESC mesh_arg{D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH};
             const D3D12_COMMAND_SIGNATURE_DESC mesh_sig{12, 1, &mesh_arg, 0};
             const D3D12_COMMAND_SIGNATURE_DESC short_sig{8, 1, &mesh_arg, 0};
             Ref<ID3D12CommandSignature> sig, short_one;
             EXPECT(SUCCEEDED(device->CreateCommandSignature(&mesh_sig, nullptr, IID_PPV_ARGS(&sig.p))) && sig.p);
             EXPECT(device->CreateCommandSignature(&short_sig, nullptr, IID_PPV_ARGS(&short_one.p)) == E_INVALIDARG);
+            D3D12_INDIRECT_ARGUMENT_DESC with_root[] = {{D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT}, mesh_arg};
+            with_root[0].Constant.Num32BitValuesToSet = 1;
+            const D3D12_COMMAND_SIGNATURE_DESC prefixed_sig{16, 2, with_root, 0};
+            Ref<ID3D12CommandSignature> prefixed;
+            EXPECT(device->CreateCommandSignature(&prefixed_sig, root.p, IID_PPV_ARGS(&prefixed.p)) == E_NOTIMPL &&
+                   !prefixed.p);
             EXPECT(SUCCEEDED(list->Reset(allocator.p, mesh_pso.p)));
             list->SetGraphicsRootSignature(root.p);
+            list->RSSetViewports(1, &viewport);
+            list->RSSetScissorRects(1, &scissor);
+            list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
             list->ExecuteIndirect(sig.p, 1, upload.p, args_offset, nullptr, 0);
-            // The RDNA1 path maps the signature to compute, which requires a compute PSO.
-            EXPECT(list->Close() == (mesh_compute ? E_INVALIDARG : S_OK));
+            EXPECT(list->Close() == S_OK);
             if (mesh_compute) {
-                queue->ExecuteCommandLists(1, lists);
-                EXPECT(rt::d3d12::last_execute_result(queue.p) == gabriela::ReplayResult::unsupported);
+                ID3D12Resource* const args_res = marker ? gpu_args.p : upload.p;
+                const UINT64 args_off = marker ? 0 : args_offset;
+                ID3D12Resource* const count_res = marker ? gpu_count.p : upload.p;
+                const UINT64 count_off = marker ? 0 : args_offset + 3 * sizeof(UINT);
+                std::uint8_t indirect_px[4]{};
+                D3D12_TEXTURE_COPY_LOCATION rb_dst{};
+                rb_dst.pResource = readback.p;
+                rb_dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                rb_dst.PlacedFootprint = {0, {DXGI_FORMAT_R8G8B8A8_UNORM, size, size, 1, 256}};
+                D3D12_TEXTURE_COPY_LOCATION rb_src{};
+                rb_src.pResource = target.p;
+                rb_src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+
+                // 1) max_count = 0 records a no-op cleanly.
                 EXPECT(SUCCEEDED(list->Reset(allocator.p, mesh_pso.p)));
                 list->SetGraphicsRootSignature(root.p);
+                list->RSSetViewports(1, &viewport);
                 list->ExecuteIndirect(sig.p, 0, upload.p, 0, nullptr, 0);
                 EXPECT(list->Close() == S_OK);
+
+                // 2) Out-of-bounds argument range is rejected at ExecuteIndirect.
                 EXPECT(SUCCEEDED(list->Reset(allocator.p, mesh_pso.p)));
                 list->SetGraphicsRootSignature(root.p);
-                list->ExecuteIndirect(sig.p, 1, gpu_args.p, 0, nullptr, 0);
+                list->RSSetViewports(1, &viewport);
+                list->ExecuteIndirect(sig.p, 1, upload.p, 4092, nullptr, 0);
                 EXPECT(list->Close() == E_INVALIDARG);
-                EXPECT(SUCCEEDED(list->Reset(allocator.p, mesh_pso.p)));
+
+                // 3) Live ExecuteIndirect(DISPATCH_MESH) draws red into the top-left quadrant.
+                EXPECT(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.p, mesh_pso.p)));
+                const D3D12_RESOURCE_BARRIER ind_to_rt =
+                    transition(target.p, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                list->ResourceBarrier(1, &ind_to_rt);
+                list->ClearRenderTargetView(rtv, blue, 0, nullptr);
                 list->SetGraphicsRootSignature(root.p);
-                list->ExecuteIndirect(sig.p, 1, gpu_args.p, 0, gpu_count.p, 0);
-                EXPECT(list->Close() == E_INVALIDARG);
-                std::puts("Mesh marker C: compute produced (1,1,1); indirect mesh Close rejected with no count "
-                          "and with a GPU count of zero");
-                Ref<ID3D12GraphicsCommandList> valid;
-                EXPECT(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.p, nullptr,
-                                                           IID_PPV_ARGS(&valid.p))));
-                EXPECT(valid->Close() == S_OK);
-                ID3D12CommandList* batch[] = {valid.p, list.p};
-                queue->ExecuteCommandLists(2, batch);
-                EXPECT(rt::d3d12::last_execute_result(queue.p) == gabriela::ReplayResult::unsupported);
+                list->RSSetViewports(1, &viewport);
+                list->RSSetScissorRects(1, &scissor);
+                list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+                list->SetGraphicsRoot32BitConstants(0, 2, origin, 0);
+                list->SetGraphicsRootConstantBufferView(1, upload_va);
+                list->ExecuteIndirect(sig.p, 1, args_res, args_off, nullptr, 0);
+                const D3D12_RESOURCE_BARRIER ind_to_cp =
+                    transition(target.p, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                list->ResourceBarrier(1, &ind_to_cp);
+                list->CopyTextureRegion(&rb_dst, 0, 0, 0, &rb_src, nullptr);
+                EXPECT(list->Close() == S_OK);
+                queue->ExecuteCommandLists(1, lists);
+                EXPECT(rt::d3d12::last_execute_result(queue.p) == gabriela::ReplayResult::success);
+                EXPECT(SUCCEEDED(queue->Signal(fence.p, 2)) && SUCCEEDED(fence->SetEventOnCompletion(2, nullptr)));
+                std::memcpy(indirect_px, static_cast<const std::uint8_t*>(mapped) + 4 * 256 + 4 * 4, 4);
+                EXPECT(indirect_px[0] == 255 && indirect_px[1] == 0 && indirect_px[2] == 0 && indirect_px[3] == 255);
+
+                // 4) GPU count = 0 skips the indirect mesh draw, leaving the target blue.
+                EXPECT(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.p, mesh_pso.p)));
+                list->ResourceBarrier(1, &ind_to_rt);
+                list->ClearRenderTargetView(rtv, blue, 0, nullptr);
+                list->SetGraphicsRootSignature(root.p);
+                list->RSSetViewports(1, &viewport);
+                list->RSSetScissorRects(1, &scissor);
+                list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+                list->SetGraphicsRoot32BitConstants(0, 2, origin, 0);
+                list->SetGraphicsRootConstantBufferView(1, upload_va);
+                list->ExecuteIndirect(sig.p, 1, args_res, args_off, count_res, count_off);
+                list->ResourceBarrier(1, &ind_to_cp);
+                list->CopyTextureRegion(&rb_dst, 0, 0, 0, &rb_src, nullptr);
+                EXPECT(list->Close() == S_OK);
+                queue->ExecuteCommandLists(1, lists);
+                EXPECT(rt::d3d12::last_execute_result(queue.p) == gabriela::ReplayResult::success);
+                EXPECT(SUCCEEDED(queue->Signal(fence.p, 3)) && SUCCEEDED(fence->SetEventOnCompletion(3, nullptr)));
+                std::memcpy(indirect_px, static_cast<const std::uint8_t*>(mapped) + 4 * 256 + 4 * 4, 4);
+                EXPECT(indirect_px[0] == 0 && indirect_px[1] == 0 && indirect_px[2] == 255 && indirect_px[3] == 255);
+                std::puts("Mesh indirect compute: DISPATCH_MESH (1,1,1) drew red quad and count=0 left blue");
+
+                // 5) Root signatures exceeding 8 user SGPRs (s8..s19 overlaps s16..s27) work under --mesh-compute
+                // for both DispatchMesh and ExecuteIndirect(DISPATCH_MESH) via split per-stage push windows.
+                Ref<ID3D12RootSignature> wide_root;
+                {
+                    D3D12_ROOT_PARAMETER wide_params[3] = {};
+                    wide_params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                    wide_params[0].Constants = {0, 0, 2};
+                    wide_params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+                    wide_params[1].Descriptor = {1, 0};
+                    wide_params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                    wide_params[2].Constants = {2, 0, 8};
+                    D3D12_VERSIONED_ROOT_SIGNATURE_DESC wide_desc{};
+                    wide_desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+                    wide_desc.Desc_1_0 = {3, wide_params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+                    const auto wide_blob = serialize_root_signature(wide_desc);
+                    EXPECT(!wide_blob.empty() && SUCCEEDED(device->CreateRootSignature(
+                        0, wide_blob.data(), wide_blob.size(), IID_PPV_ARGS(&wide_root.p))));
+                }
+                Ref<ID3D12PipelineState> wide_pso;
+                Stream wide_stream;
+                wide_stream.add(RootSubobject{.inner = wide_root.p}).add(MsSubobject{.inner = ms})
+                    .add(PsSubobject{.inner = ps}).add(TargetsSubobject{.inner = one_target()});
+                EXPECT(SUCCEEDED(create(device.p, wide_stream, wide_pso)));
+                const UINT pad[8] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u,
+                                     0x55555555u, 0x66666666u, 0x77777777u, 0x88888888u};
+
+                EXPECT(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.p, wide_pso.p)));
+                list->ResourceBarrier(1, &ind_to_rt);
+                list->ClearRenderTargetView(rtv, blue, 0, nullptr);
+                list->SetGraphicsRootSignature(wide_root.p);
+                list->RSSetViewports(1, &viewport);
+                list->RSSetScissorRects(1, &scissor);
+                list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+                list->SetGraphicsRoot32BitConstants(0, 2, origin, 0);
+                list->SetGraphicsRootConstantBufferView(1, upload_va);
+                list->SetGraphicsRoot32BitConstants(2, 8, pad, 0);
+                list6->DispatchMesh(1, 1, 1);
+                list->ResourceBarrier(1, &ind_to_cp);
+                list->CopyTextureRegion(&rb_dst, 0, 0, 0, &rb_src, nullptr);
+                EXPECT(list->Close() == S_OK);
+                queue->ExecuteCommandLists(1, lists);
+                EXPECT(rt::d3d12::last_execute_result(queue.p) == gabriela::ReplayResult::success);
+                EXPECT(SUCCEEDED(queue->Signal(fence.p, 4)) && SUCCEEDED(fence->SetEventOnCompletion(4, nullptr)));
+                std::memcpy(indirect_px, static_cast<const std::uint8_t*>(mapped) + 4 * 256 + 4 * 4, 4);
+                EXPECT(indirect_px[0] == 255 && indirect_px[1] == 0 && indirect_px[2] == 0 && indirect_px[3] == 255);
+
+                EXPECT(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.p, wide_pso.p)));
+                list->ResourceBarrier(1, &ind_to_rt);
+                list->ClearRenderTargetView(rtv, blue, 0, nullptr);
+                list->SetGraphicsRootSignature(wide_root.p);
+                list->RSSetViewports(1, &viewport);
+                list->RSSetScissorRects(1, &scissor);
+                list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+                list->SetGraphicsRoot32BitConstants(0, 2, origin, 0);
+                list->SetGraphicsRootConstantBufferView(1, upload_va);
+                list->SetGraphicsRoot32BitConstants(2, 8, pad, 0);
+                list->ExecuteIndirect(sig.p, 1, args_res, args_off, nullptr, 0);
+                list->ResourceBarrier(1, &ind_to_cp);
+                list->CopyTextureRegion(&rb_dst, 0, 0, 0, &rb_src, nullptr);
+                EXPECT(list->Close() == S_OK);
+                queue->ExecuteCommandLists(1, lists);
+                EXPECT(rt::d3d12::last_execute_result(queue.p) == gabriela::ReplayResult::success);
+                EXPECT(SUCCEEDED(queue->Signal(fence.p, 5)) && SUCCEEDED(fence->SetEventOnCompletion(5, nullptr)));
+                std::memcpy(indirect_px, static_cast<const std::uint8_t*>(mapped) + 4 * 256 + 4 * 4, 4);
+                EXPECT(indirect_px[0] == 255 && indirect_px[1] == 0 && indirect_px[2] == 0 && indirect_px[3] == 255);
+                std::puts("Mesh split window: DispatchMesh and ExecuteIndirect matched red with overlapping s8..s19 root signature");
             }
         }
-        EXPECT(SUCCEEDED(queue->Signal(fence.p, 2)) && SUCCEEDED(fence->SetEventOnCompletion(2, nullptr)));
+        const UINT64 done_fence = mesh_compute ? 6 : 2;
+        EXPECT(SUCCEEDED(queue->Signal(fence.p, done_fence)) &&
+               SUCCEEDED(fence->SetEventOnCompletion(done_fence, nullptr)));
 
         // D3D-291: pipeline statistics around mesh draws. Query 0 holds a vertex draw, two mesh draws and another
         // vertex draw, which the layer splits into a full, a mesh and a full segment; query 1 holds one mesh draw;

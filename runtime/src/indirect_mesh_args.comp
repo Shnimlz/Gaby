@@ -1,0 +1,94 @@
+// Converts D3D12_DISPATCH_MESH_ARGUMENTS (and optional GPU count) into Vulkan indirect dispatch/draw/clear records
+// for --mesh-compute ExecuteIndirect(DISPATCH_MESH). Each 48-byte entry holds:
+//   [0..3]   VkDispatchIndirectCommand (gx, gy, gz, 0)
+//   [4..7]   VkDrawIndirectCommand     (vertexCount, 1, 0, 0)
+//   [8..11]  clear dispatch + dwords   (clear_groups, 1, 1, dwords)
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Args { uint args[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Count { uint count_words[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Out { uint out_words[]; };
+
+layout(push_constant) uniform Constants {
+    uint max_count;
+    uint stride_words;
+    uint args_word_offset;
+    uint count_word_offset;
+    uint has_count;
+    uint slot_bytes;
+    uint max_prims;
+    uint max_groups;
+} pc;
+
+void emit_empty(uint out_base) {
+    out_words[out_base + 0u] = 0u;
+    out_words[out_base + 1u] = 0u;
+    out_words[out_base + 2u] = 0u;
+    out_words[out_base + 3u] = 0u;
+    out_words[out_base + 4u] = 0u;
+    out_words[out_base + 5u] = 1u;
+    out_words[out_base + 6u] = 0u;
+    out_words[out_base + 7u] = 0u;
+    out_words[out_base + 8u] = 0u;
+    out_words[out_base + 9u] = 0u;
+    out_words[out_base + 10u] = 0u;
+    out_words[out_base + 11u] = 0u;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.max_count) return;
+
+    uint effective = pc.max_count;
+    if (pc.has_count != 0u) {
+        uint gpu_count = count_words[pc.count_word_offset];
+        if (gpu_count < effective) effective = gpu_count;
+    }
+
+    uint out_base = i * 12u;
+    if (i >= effective) {
+        emit_empty(out_base);
+        return;
+    }
+
+    uint arg_base = pc.args_word_offset + i * pc.stride_words;
+    uint gx = args[arg_base + 0u];
+    uint gy = args[arg_base + 1u];
+    uint gz = args[arg_base + 2u];
+
+    if (gx == 0u || gy == 0u || gz == 0u || gx > 65535u || gy > 65535u || gz > 65535u) {
+        emit_empty(out_base);
+        return;
+    }
+    if (gx > pc.max_groups / gy) {
+        emit_empty(out_base);
+        return;
+    }
+    uint gxy = gx * gy;
+    if (gxy > pc.max_groups / gz) {
+        emit_empty(out_base);
+        return;
+    }
+
+    uint groups = gxy * gz;
+    uint vertices = groups * pc.max_prims * 3u;
+    uint dwords = (groups * pc.slot_bytes + 3u) >> 2;
+    // indirect_mesh_clear.comp clears 8 dwords per invocation and 64 invocations per group (512 dwords/group).
+    uint clear_groups = dwords != 0u ? ((dwords + 511u) >> 9) : 0u;
+
+    out_words[out_base + 0u] = gx;
+    out_words[out_base + 1u] = gy;
+    out_words[out_base + 2u] = gz;
+    out_words[out_base + 3u] = 0u;
+
+    out_words[out_base + 4u] = vertices;
+    out_words[out_base + 5u] = 1u;
+    out_words[out_base + 6u] = 0u;
+    out_words[out_base + 7u] = 0u;
+
+    out_words[out_base + 8u] = clear_groups;
+    out_words[out_base + 9u] = clear_groups != 0u ? 1u : 0u;
+    out_words[out_base + 10u] = clear_groups != 0u ? 1u : 0u;
+    out_words[out_base + 11u] = dwords;
+}

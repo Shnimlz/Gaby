@@ -17,8 +17,11 @@
 #include "statistics_sum_spirv.h"
 #include "vulkan13_features.h"
 #include "vulkan_depth24.h"
+#include "vulkan_hang_diag.h"
 #include "vulkan_indirect_dispatch_count.h"
+#include "vulkan_indirect_mesh.h"
 #include "vulkan_scratch.h"
+#include "vulkan_title_image_pool.h"
 #include "vulkan_replay.h"
 #include "queue_families.h"
 #include "resource_tiling.h"
@@ -101,7 +104,7 @@ struct VulkanDeviceFunctions {
     X(vkCreatePipelineCache) X(vkDestroyPipelineCache)                                                        \
     X(vkCreateEvent) X(vkDestroyEvent) X(vkResetEvent) X(vkCmdSetEvent) X(vkCmdWaitEvents) X(vkCmdDrawMeshTasksEXT) \
     X(vkCreateRenderPass2) X(vkDestroyRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer)               \
-    X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass)
+    X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdWriteBufferMarkerAMD) X(vkGetDeviceFaultInfoEXT)
 #define GABRIELA_VK_MEMBER(name) PFN_##name name = nullptr;
     GABRIELA_VK_DEVICE_FUNCTIONS(GABRIELA_VK_MEMBER)
 #undef GABRIELA_VK_MEMBER
@@ -414,6 +417,7 @@ public:
         bindless_slot,
         image_view,
         image,
+        pooled_title_image,
         sparse_resource,
         buffer,
         device_memory,
@@ -491,6 +495,9 @@ public:
                 break;
             case Kind::image:
                 vk.vkDestroyImage(device, reinterpret_cast<VkImage>(item.handle), nullptr);
+                break;
+            case Kind::pooled_title_image:
+                delete reinterpret_cast<PooledTitleImage*>(item.handle);
                 break;
             case Kind::sparse_resource:
                 // Releases the resource and its page backing together after outstanding submissions.
@@ -1089,6 +1096,7 @@ public:
 
     ~VulkanContext() {
         fence_dispatcher_.reset();
+        hang_diag_.reset();
         deletion_queue_.drain(UINT64_MAX, device_, vk);
         for (const auto& [key, framebuffer] : resolve_framebuffers_)
             vk.vkDestroyFramebuffer(device_, framebuffer, nullptr);
@@ -1117,6 +1125,8 @@ public:
                                     const VkPhysicalDeviceLimits& limits) {
         std::unique_lock lock(resource_mutex_);
         counted_dispatch_ = std::make_unique<IndirectDispatchCounter>(get, device_, memory, limits);
+        indirect_mesh_ = std::make_unique<IndirectMeshPreparer>(get, device_, memory, limits);
+        replay_.max_indirect_mesh_storage = limits.maxStorageBufferRange;
     }
     VkDevice device() const { return device_; }
 
@@ -1551,8 +1561,40 @@ public:
     // Vulkan requires external synchronisation of a VkQueue; every D3D12 queue of the device may share one.
     std::mutex& submit_mutex() { return submit_mutex_; }
 
+    void configure_hang_diag(const VkPhysicalDeviceMemoryProperties& memory, bool buffer_marker, bool device_fault) {
+        const char* env = std::getenv("GABRIELA_DEVICE_MARKERS");
+        const bool enable_markers = buffer_marker && env && env[0] && env[0] != '0';
+        HangDiagnostics::Functions fn{
+            vk.vkCreateBuffer,
+            vk.vkDestroyBuffer,
+            vk.vkGetBufferMemoryRequirements,
+            vk.vkAllocateMemory,
+            vk.vkFreeMemory,
+            vk.vkBindBufferMemory,
+            vk.vkMapMemory,
+            vk.vkUnmapMemory,
+            vk.vkCmdWriteBufferMarkerAMD,
+            vk.vkGetDeviceFaultInfoEXT,
+        };
+        hang_diag_ = std::make_unique<HangDiagnostics>(device_, fn, memory, enable_markers, device_fault);
+        replay_.hang_mark_begin = [this](VkCommandBuffer cb, const char* op, const char* shader,
+                                         std::uint64_t pipeline, std::uint32_t a, std::uint32_t b,
+                                         std::uint32_t c, std::uint32_t d) -> std::uint32_t {
+            return hang_diag_ ? hang_diag_->begin_op(cb, op, shader, pipeline, a, b, c, d) : 0;
+        };
+        replay_.hang_mark_end = [this](VkCommandBuffer cb, std::uint32_t seq) {
+            if (hang_diag_) hang_diag_->end_op(cb, seq);
+        };
+    }
+
     void mark_device_lost() noexcept {
-        device_lost_.store(true, std::memory_order_release);
+        const bool was_lost = device_lost_.exchange(true, std::memory_order_acq_rel);
+        if (!was_lost && hang_diag_) {
+            try {
+                hang_diag_->report();
+            } catch (...) {
+            }
+        }
         if (fence_dispatcher_) {
             try {
                 fence_dispatcher_->notify_device_lost();
@@ -1693,6 +1735,7 @@ private:
     bool loaded_ = false;
     bool ray_tracing_ = false;
     std::unique_ptr<XdxrBuilder> xdxr_;   // set: acceleration structures are XDXR BVH4 records
+    std::unique_ptr<HangDiagnostics> hang_diag_;
     std::atomic<bool> device_lost_{false};
     alignas(64) std::shared_mutex resource_mutex_;  // shared for prepare lookups, unique for add/remove
     alignas(64) std::mutex tracker_mutex_;
@@ -1749,6 +1792,7 @@ private:
     std::unique_ptr<PredicateReducer> predicate_reducer_;
     std::unique_ptr<PredicatedBufferCopier> predicated_copier_;
     std::unique_ptr<IndirectDispatchCounter> counted_dispatch_;
+    std::unique_ptr<IndirectMeshPreparer> indirect_mesh_;
     std::uint32_t predicate_family_ = UINT32_MAX;
     std::uint32_t transfer_only_family_ = UINT32_MAX;
     DebugLabelFunctions labels_;
@@ -2310,6 +2354,7 @@ private:
         std::unique_ptr<PredicateReducer::Batch> batch;
         std::unique_ptr<PredicatedBufferCopier::Batch> copy_batch;
         std::unique_ptr<IndirectDispatchCounter::Batch> counted_batch;
+        std::unique_ptr<IndirectMeshPreparer::Batch> indirect_mesh_batch;
         if (captures) {
             if (kind_ == QueueKind::copy || !context_.predicate_reducer_ || family_ != context_.predicate_family_)
                 return ReplayResult::unsupported;
@@ -2366,6 +2411,26 @@ private:
             };
             replay.emit_counted_dispatch = [this](VkCommandBuffer cb, const CountedDispatch& job) {
                 context_.counted_dispatch_->emit(cb, job);
+            };
+        }
+        if (kind_ == QueueKind::direct && context_.indirect_mesh_) {
+            replay.prepare_indirect_mesh = [this, &tracker_lock, &indirect_mesh_batch](
+                VkBuffer args, VkDeviceSize args_offset, VkBuffer count, VkDeviceSize count_offset,
+                VkBuffer scratch, VkDeviceSize scratch_offset, VkDeviceSize scratch_bytes,
+                std::uint32_t stride, std::uint32_t max_count, std::uint32_t slot_bytes,
+                std::uint32_t max_prims, std::uint32_t max_groups, IndirectMeshDispatch& out) {
+                if (!tracker_lock.owns_lock()) tracker_lock.lock();
+                if (!indirect_mesh_batch) indirect_mesh_batch = context_.indirect_mesh_->batch();
+                return indirect_mesh_batch->prepare(args, args_offset, count, count_offset, scratch, scratch_offset,
+                                                    scratch_bytes, stride, max_count, slot_bytes, max_prims,
+                                                    max_groups, out);
+            };
+            replay.emit_indirect_mesh_args = [this](VkCommandBuffer cb, const IndirectMeshDispatch& job) {
+                context_.indirect_mesh_->emit_args(cb, job);
+            };
+            replay.emit_indirect_mesh_clear = [this](VkCommandBuffer cb, const IndirectMeshDispatch& job,
+                                                     std::uint32_t index) {
+                context_.indirect_mesh_->emit_clear(cb, job, index);
             };
         }
         if (context_.depth24_ && !transfer_only) {
@@ -2492,9 +2557,8 @@ private:
 
         CommandSlot* slot = acquire();
         if (!slot) return ReplayResult::unsupported;
-        slot->khr_instances = std::move(khr_guard.stages);  // freed when this slot is reused
-        khr_guard.stages.clear();
-        command_buffer = slot->buffer;
+        std::size_t slot_index = std::size_t(slot - buffers_.data());
+        command_buffer = buffers_[slot_index].buffer;
         // MoltenVK writes a timestamp at the end of a Metal encoder and resolves it with a blit that nothing orders
         // after that write, so a copy in the same or the next command buffer reads the old value (docs section 4.6).
         // An event set and waited for in this command buffer orders it after this submission's timestamps; a wait for
@@ -2503,10 +2567,15 @@ private:
         const auto& events = context_.vk;
         if (context_.order_timestamp_copies() && events.vkCreateEvent && events.vkDestroyEvent && events.vkResetEvent &&
             events.vkCmdSetEvent && events.vkCmdWaitEvents)
-            replay.order_timestamp_copy = [this, slot, &ordered_timestamps](VkCommandBuffer cb) {
+            replay.order_timestamp_copy = [this, &ordered_timestamps](VkCommandBuffer cb) {
                 const VkEvent event = take_event();
                 if (!event) return;
-                slot->events.push_back(event);
+                for (auto& s : buffers_) {
+                    if (s.buffer == cb) {
+                        s.events.push_back(event);
+                        break;
+                    }
+                }
                 const auto& vk = context_.vk;
                 vk.vkCmdSetEvent(cb, event, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
                 vk.vkCmdWaitEvents(cb, 1, &event, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -2514,7 +2583,8 @@ private:
                 ordered_timestamps = true;
             };
         const auto discard = [&] {
-            if (context_.vk.vkResetCommandBuffer(command_buffer, 0) == VK_SUCCESS) slot->ticket = 0;
+            if (context_.vk.vkResetCommandBuffer(buffers_[slot_index].buffer, 0) == VK_SUCCESS)
+                buffers_[slot_index].ticket = 0;
         };
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -2527,7 +2597,12 @@ private:
             const bool ended = context_.vk.vkEndCommandBuffer(command_buffer) == VK_SUCCESS;
             resource_lock.unlock();
             const bool submitted = ended && submit(command_buffer, VK_NULL_HANDLE, 0);
-            if (!submitted) discard();
+            if (submitted) {
+                buffers_[slot_index].khr_instances = std::move(khr_guard.stages);
+                khr_guard.stages.clear();
+            } else {
+                discard();
+            }
             if (depth24_guard.active) {
                 context_.depth24_->retire(progress_, 0);
                 depth24_guard.active = false;
@@ -2595,11 +2670,69 @@ private:
         bool wrote_readback = false;
         VkPipelineStageFlags2 readback_stages = 0;
         std::uint32_t open_labels = 0;  // events may span the lists of one ExecuteCommandLists
+        static const std::uint32_t submit_chunk = [] {
+            const char* env = std::getenv("GABRIELA_SUBMIT_CHUNK");
+            if (!env || !*env) return 0u;
+            const unsigned long val = std::strtoul(env, nullptr, 10);
+            return std::uint32_t(val);
+        }();
+        const std::uint64_t initial_submitted = submitted_;
+        std::uint32_t chunk_ops = 0;
+        bool split_failed = false;
+        bool waited_initial = false;
+        std::optional<std::size_t> last_submitted_slot;
+        if (submit_chunk) {
+            replay.maybe_split_submit = [&](VkCommandBuffer& cb) -> bool {
+                if (chunk_ops < submit_chunk) {
+                    ++chunk_ops;
+                    return true;
+                }
+                if (context_.vk.vkEndCommandBuffer(cb) != VK_SUCCESS) {
+                    if (context_.vk.vkResetCommandBuffer(cb, 0) == VK_SUCCESS) buffers_[slot_index].ticket = 0;
+                    split_failed = true;
+                    return false;
+                }
+                const std::uint64_t wait_val =
+                    last_submitted_slot ? submitted_ : (ordered_timestamps ? initial_submitted : 0);
+                if (wait_val) {
+                    waits_.push_back(progress_);
+                    wait_values_.push_back(wait_val);
+                    if (!last_submitted_slot) waited_initial = true;
+                }
+                const bool chunk_ok = submit(cb, VK_NULL_HANDLE, 0);
+                if (!chunk_ok) {
+                    if (wait_val && !waits_.empty()) {
+                        waits_.pop_back();
+                        wait_values_.pop_back();
+                    }
+                    if (context_.vk.vkResetCommandBuffer(cb, 0) == VK_SUCCESS) buffers_[slot_index].ticket = 0;
+                    split_failed = true;
+                    return false;
+                }
+                last_submitted_slot = slot_index;
+                CommandSlot* next_slot = acquire_split_slot();
+                if (!next_slot) {
+                    split_failed = true;
+                    return false;
+                }
+                slot_index = std::size_t(next_slot - buffers_.data());
+                if (context_.vk.vkBeginCommandBuffer(next_slot->buffer, &begin) != VK_SUCCESS) {
+                    if (context_.vk.vkResetCommandBuffer(next_slot->buffer, 0) == VK_SUCCESS) next_slot->ticket = 0;
+                    split_failed = true;
+                    return false;
+                }
+                cb = next_slot->buffer;
+                command_buffer = cb;
+                chunk_ops = 1;
+                return true;
+            };
+        }
         for (std::size_t i = 0; i < lists.size(); ++i) {
             const auto& list = prepared[i];
             emit(list, command_buffer, replay, &next_tracker, &open_labels);
             wrote_readback |= list.wrote_readback;
             readback_stages |= list.readback_src_stages;
+            if (split_failed) break;
         }
         close_labels(command_buffer, replay, open_labels);
         // Only flush GPU writes to the host domain when this batch actually wrote to a readback buffer.
@@ -2632,29 +2765,31 @@ private:
                                                  0, 1, &host, 0, nullptr, 0, nullptr);
             }
         }
-        const bool ended = context_.vk.vkEndCommandBuffer(command_buffer) == VK_SUCCESS;
+        const bool ended = !split_failed && context_.vk.vkEndCommandBuffer(command_buffer) == VK_SUCCESS;
         const auto recorded = measure ? Clock::now() : Clock::time_point{};
         resource_lock.unlock();  // release resource_mutex_ before vkQueueSubmit while keeping tracker_lock held
-        const bool wait_previous = ordered_timestamps && submitted_;
+        const bool wait_previous =
+            !split_failed && (last_submitted_slot.has_value() || (ordered_timestamps && !waited_initial)) && submitted_;
         if (wait_previous) {
             waits_.push_back(progress_);
             wait_values_.push_back(submitted_);
         }
         const bool submitted = ended && submit(command_buffer, VK_NULL_HANDLE, 0);
-        if (!submitted && (!storage_images.empty() || !zero_buffers.empty())) {
+        const bool any_submitted = submitted || last_submitted_slot.has_value();
+        if (!any_submitted && (!storage_images.empty() || !zero_buffers.empty())) {
             // not initialized after all: try again with the next submission
             std::lock_guard lock(context_.storage_mutex_);
             context_.storage_pending_.insert(storage_images.begin(), storage_images.end());
             context_.zero_pending_.insert(context_.zero_pending_.end(), zero_buffers.begin(), zero_buffers.end());
         }
-        if (submitted && (!storage_images.empty() || !zero_buffers.empty())) {
+        if (any_submitted && (!storage_images.empty() || !zero_buffers.empty())) {
             std::lock_guard lock(context_.storage_mutex_);
             context_.storage_init_semaphore_ = progress_;
             context_.storage_init_value_ = submitted_;
             ++context_.storage_init_version_;
             storage_init_seen_ = context_.storage_init_version_;
         }
-        if (submitted && bindless_uploaded) {
+        if (any_submitted && bindless_uploaded) {
             std::lock_guard lock(context_.storage_mutex_);
             context_.bindless_upload_semaphore_ = progress_;
             context_.bindless_upload_value_ = submitted_;
@@ -2665,27 +2800,32 @@ private:
             waits_.pop_back();
             wait_values_.pop_back();
         }
-        if (submitted) {
-            context_.tracker_ = std::move(next_tracker);
-            slot->predicate = std::move(batch);
-            slot->predicated_copy = std::move(copy_batch);
-            slot->counted_dispatch = std::move(counted_batch);
+        if (any_submitted) {
+            CommandSlot& hold_slot = buffers_[submitted ? slot_index : *last_submitted_slot];
+            if (submitted) context_.tracker_ = std::move(next_tracker);
+            else discard();
+            hold_slot.khr_instances = std::move(khr_guard.stages);
+            khr_guard.stages.clear();
+            hold_slot.predicate = std::move(batch);
+            hold_slot.predicated_copy = std::move(copy_batch);
+            hold_slot.counted_dispatch = std::move(counted_batch);
+            hold_slot.indirect_mesh = std::move(indirect_mesh_batch);
             queries.commit();
-            slot->segments = std::move(queries.retained);
+            hold_slot.segments = std::move(queries.retained);
         } else {
             discard();
         }
         if (depth24_guard.active) {
-            context_.depth24_->retire(progress_, submitted ? submitted_ : 0);
+            context_.depth24_->retire(progress_, any_submitted ? submitted_ : 0);
             depth24_guard.active = false;
         }
         if (scratch_guard.active) {
-            context_.scratch_->retire(progress_, submitted ? submitted_ : 0);
+            context_.scratch_->retire(progress_, any_submitted ? submitted_ : 0);
             scratch_guard.active = false;
         }
         // Under tracker_mutex_, so no other flush comes between this submit and the set's note of whether it reached
         // the queue (it keeps a single upload obligation).
-        if (bindless_commit) bindless_commit(submitted);
+        if (bindless_commit) bindless_commit(any_submitted);
         tracker_lock.unlock();
         prefix.submitted = submitted;
         if (measure && submitted) {
@@ -2961,6 +3101,7 @@ private:
         std::vector<VkEvent> events;  // order_timestamp_copy's, reset and reused once the slot completes
         std::unique_ptr<PredicatedBufferCopier::Batch> predicated_copy;
         std::unique_ptr<IndirectDispatchCounter::Batch> counted_dispatch;
+        std::unique_ptr<IndirectMeshPreparer::Batch> indirect_mesh;
         std::unique_ptr<PredicateReducer::Batch> predicate; // retained until this slot completes
         std::vector<KhrInstanceStage> khr_instances;  // KHR ARRAY_OF_POINTERS staging, same lifetime
     };
@@ -3133,6 +3274,26 @@ private:
         return reuse;
     }
 
+    // Acquires a command buffer while execute_now() already holds tracker_mutex_. Never blocks in
+    // wait_for_room() behind another queue that might need tracker_mutex_ or resource_mutex_.
+    CommandSlot* acquire_split_slot() {
+        if (context_.is_device_lost()) return nullptr;
+        if (CommandSlot* reused = recycle_finished()) {
+            if (context_.vk.vkResetCommandBuffer(reused->buffer, 0) != VK_SUCCESS) return nullptr;
+            reused->ticket = UINT64_MAX;
+            return reused;
+        }
+        VkCommandBuffer command_buffer = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        info.commandPool = pool_;
+        info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        info.commandBufferCount = 1;
+        if (context_.vk.vkAllocateCommandBuffers(context_.device(), &info, &command_buffer) != VK_SUCCESS)
+            return nullptr;
+        buffers_.push_back({command_buffer, UINT64_MAX});
+        return &buffers_.back();
+    }
+
     // A queue at the cap with nothing finished waits here for its oldest submission. execute_now() calls it before it
     // takes resource_mutex_ or tracker_mutex_: the submission waited for may itself wait on another queue's work, and
     // that queue needs those locks to submit it. One execute runs at a time on a queue, so buffers_ is this caller's.
@@ -3181,6 +3342,7 @@ private:
             reuse->predicate.reset();
             reuse->predicated_copy.reset();
             reuse->counted_dispatch.reset();
+            reuse->indirect_mesh.reset();
             reuse->ticket = UINT64_MAX;  // in use until submitted
             return reuse;
         }

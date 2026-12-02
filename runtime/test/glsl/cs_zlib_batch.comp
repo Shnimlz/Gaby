@@ -1,0 +1,203 @@
+// Synthetic Vulkan benchmark. Each invocation inflates one independent zlib stream.
+// The host supplies validated, disjoint word-aligned ranges in the heap. Four DWORDs
+// per job describe input offset/length and output offset/length. Status words follow.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 32) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint word[]; };
+layout(push_constant) uniform UserData {
+    uint s[32];
+    uvec2 heap_base;
+    uvec2 code_base;
+} pc;
+
+uint input_words, output_words, bit_position, bit_limit, output_size, written;
+uint adler_a, adler_b;
+bool bad;
+uint lengths[320];
+uint counts[48];
+uint symbols[339];
+
+uint input_byte(uint index) {
+    return (Words(pc.heap_base).word[input_words + index / 4u] >> ((index & 3u) * 8u)) & 255u;
+}
+
+uint peek_bits(uint n) {
+    Words heap = Words(pc.heap_base);
+    uint index = input_words + bit_position / 32u;
+    uint shift = bit_position & 31u;
+    uint value = heap.word[index] >> shift;
+    if (shift + n > 32u) value |= heap.word[index + 1u] << (32u - shift);
+    return value & ((1u << n) - 1u);
+}
+
+uint read_bits(uint n) {
+    if (n > bit_limit - bit_position) {
+        bad = true;
+        return 0u;
+    }
+    uint value = peek_bits(n);
+    bit_position += n;
+    return value;
+}
+
+bool build_tree(uint start, uint length, uint tree, uint symbol_base) {
+    uint base = tree * 16u;
+    for (uint i = 0u; i < 16u; ++i) counts[base + i] = 0u;
+    for (uint i = 0u; i < length; ++i) ++counts[base + lengths[start + i]];
+    counts[base] = 0u;
+    uint next[16];
+    uint offset = 0u, available = 1u;
+    for (uint i = 1u; i <= 15u; ++i) {
+        available *= 2u;
+        if (counts[base + i] > available) return false;
+        available -= counts[base + i];
+        next[i] = offset;
+        offset += counts[base + i];
+    }
+    for (uint i = 0u; i < length; ++i) {
+        uint bits = lengths[start + i];
+        if (bits != 0u) symbols[symbol_base + next[bits]++] = i;
+    }
+    return true;
+}
+
+uint decode_symbol(uint tree, uint symbol_base) {
+    uint code = 0u, first = 0u, offset = 0u;
+    uint limit = min(15u, bit_limit - bit_position);
+    uint upcoming = peek_bits(limit);
+    for (uint bits = 1u; bits <= limit; ++bits) {
+        code = 2u * code + (upcoming & 1u);
+        upcoming >>= 1u;
+        uint count = counts[tree * 16u + bits];
+        if (code >= first && code - first < count) {
+            bit_position += bits;
+            return symbols[symbol_base + offset + code - first];
+        }
+        offset += count;
+        first = 2u * (first + count);
+    }
+    bad = true;
+    return 0u;
+}
+
+bool trees(uint type) {
+    if (type == 1u) {
+        for (uint i = 0u; i < 288u; ++i)
+            lengths[i] = i < 144u ? 8u : i < 256u ? 9u : i < 280u ? 7u : 8u;
+        for (uint i = 288u; i < 320u; ++i) lengths[i] = 5u;
+        return build_tree(0u, 288u, 0u, 0u) && build_tree(288u, 32u, 1u, 288u);
+    }
+
+    uint literals = 257u + read_bits(5u), distances = 1u + read_bits(5u), codes = 4u + read_bits(4u);
+    if (bad || literals > 286u) return false;
+    const uint order[19] = uint[19](16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15);
+    for (uint i = 0u; i < 19u; ++i) lengths[i] = 0u;
+    for (uint i = 0u; i < codes; ++i) lengths[order[i]] = read_bits(3u);
+    if (bad || !build_tree(0u, 19u, 2u, 320u)) return false;
+    uint total = literals + distances, i = 0u;
+    while (i < total) {
+        uint value = decode_symbol(2u, 320u);
+        uint repeat = 1u;
+        if (value == 16u) {
+            if (i == 0u) return false;
+            value = lengths[i - 1u];
+            repeat = 3u + read_bits(2u);
+        } else if (value == 17u || value == 18u) {
+            repeat = value == 17u ? 3u + read_bits(3u) : 11u + read_bits(7u);
+            value = 0u;
+        }
+        if (bad || repeat > total - i) return false;
+        for (uint j = 0u; j < repeat; ++j) lengths[i++] = value;
+    }
+    return lengths[256] != 0u && build_tree(0u, literals, 0u, 0u) &&
+           build_tree(literals, distances, 1u, 288u);
+}
+
+void emit_byte(uint value) {
+    uint word = output_words + written / 4u;
+    uint shift = (written & 3u) * 8u;
+    if (shift == 0u) Words(pc.heap_base).word[word] = value;
+    else Words(pc.heap_base).word[word] |= value << shift;
+    ++written;
+    adler_a += value;
+    if (adler_a >= 65521u) adler_a -= 65521u;
+    adler_b += adler_a;
+    if (adler_b >= 65521u) adler_b -= 65521u;
+}
+
+bool inflate_blocks() {
+    const uint length_base[29] = uint[29](
+        3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258);
+    const uint distance_base[30] = uint[30](
+        1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,
+        4097,6145,8193,12289,16385,24577);
+    uint final_block = 0u;
+    while (final_block == 0u && !bad) {
+        final_block = read_bits(1u);
+        uint type = read_bits(2u);
+        if (type == 0u) {
+            bit_position = (bit_position + 7u) & ~7u;
+            uint n = read_bits(16u);
+            uint inverse = read_bits(16u);
+            if (bad || n != (inverse ^ 65535u) || n > output_size - written ||
+                n > (bit_limit - bit_position) / 8u) return false;
+            for (uint i = 0u; i < n; ++i) emit_byte(read_bits(8u));
+            continue;
+        }
+        if (type == 3u || !trees(type)) return false;
+        while (!bad) {
+            uint symbol = decode_symbol(0u, 0u);
+            if (bad) return false;
+            if (symbol < 256u) {
+                if (written == output_size) return false;
+                emit_byte(symbol);
+                continue;
+            }
+            if (symbol == 256u) break;
+            if (symbol > 285u) return false;
+            uint index = symbol - 257u;
+            uint length = length_base[index] + read_bits(index < 8u || index == 28u ? 0u : index / 4u - 1u);
+            uint d = decode_symbol(1u, 288u);
+            if (bad || d >= 30u) return false;
+            uint distance = distance_base[d] + read_bits(d < 4u ? 0u : d / 2u - 1u);
+            if (bad || distance > written || length > output_size - written) return false;
+            for (uint j = 0u; j < length; ++j) {
+                uint src = written - distance;
+                uint value = (Words(pc.heap_base).word[output_words + src / 4u] >> ((src & 3u) * 8u)) & 255u;
+                emit_byte(value);
+            }
+        }
+    }
+    return !bad && written == output_size && (bit_position + 7u) / 8u == bit_limit / 8u;
+}
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uint jobs = pc.s[4];
+    if (id >= jobs) return;
+    Words heap = Words(pc.heap_base);
+    uint row = id * 4u;
+    input_words = heap.word[row];
+    uint input_size = heap.word[row + 1u];
+    output_words = heap.word[row + 2u];
+    output_size = heap.word[row + 3u];
+    heap.word[jobs * 4u + id] = 1u;
+    if (input_size < 6u) return;
+    uint cmf = input_byte(0u), flags = input_byte(1u);
+    if ((cmf & 15u) != 8u || (cmf >> 4u) > 7u || (flags & 32u) != 0u ||
+        ((cmf * 256u + flags) % 31u) != 0u) return;
+    bit_position = 16u;
+    bit_limit = (input_size - 4u) * 8u;
+    written = 0u;
+    adler_a = 1u;
+    adler_b = 0u;
+    bad = false;
+    if (!inflate_blocks()) return;
+    uint end = input_size - 4u;
+    uint expected = (input_byte(end) << 24u) | (input_byte(end + 1u) << 16u) |
+                    (input_byte(end + 2u) << 8u) | input_byte(end + 3u);
+    if ((adler_b << 16u | adler_a) == expected) heap.word[jobs * 4u + id] = 0u;
+}

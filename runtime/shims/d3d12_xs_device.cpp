@@ -101,7 +101,7 @@ struct DeviceProxy {
     // The device's IDXGIDevice1 (see "IDXGIDevice1 on the device" below): a title's IDXGIDevice1* points here.
     void** dxgi_vtable;
     DxgiAdapterProvider adapter_provider;
-    ResourceByVaProvider resource_provider;  // slot 70: a buffer by console VA; null leaves slot 70 on the null view
+    ResourceByVaProvider resource_provider;  // slots 70/71: a buffer by console VA; null leaves them on the null view
     std::atomic<int> gpu_thread_priority;
     std::atomic<unsigned> max_frame_latency;
     // The first-frame subset of SetFrameIntervalX/ScheduleFrameEventX/WaitFrameEventX. Tokens were never measured;
@@ -409,6 +409,7 @@ const char* slot_name(unsigned slot) {
         case 62: return "Xbox CreateComputePipelineState";
         case 67: return "Xbox DeserializeComputePipelineStateX";
         case 70: return "Xbox shader-resource view from raw words";
+        case 71: return "Xbox unordered-access view from raw words";
         case 73: return "Xbox CreateCommandListX -> PC CreateCommandList";
         case 74: return "Xbox (pointer, u32, pointer) stand-in";
         case 75: return "CreateCommandQueue1 -> queue proxy";
@@ -2614,21 +2615,19 @@ HRESULT proxy_create_command_list_x(DeviceProxy* self, std::uint64_t desc_word, 
     return wrap_list(static_cast<IUnknown*>(created), self, riid, out);
 }
 
-// Xbox device slot 70: (texture_words, view_desc, destination), no return value. The retail executable's SRV writer
-// makes a view from raw descriptions and a GPU address with no resource object (docs/retail_boot_chain.md, stop 14).
-// The PC slot 70 is ID3D12Device8::CreatePlacedResource1, which would take the destination handle for a resource
-// description and write through it, so it is never forwarded.
+// Xbox device slots 70 and 71: (texture_words, view_desc, destination), no return value. The retail executable's view
+// writers make SRVs (slot 70) and UAVs (slot 71) from raw descriptions and a GPU address with no resource object
+// (docs/retail_boot_chain.md, stop 14). The PC slots 70/71 are ID3D12Device8::CreatePlacedResource1 and
+// CreateSamplerFeedbackUnorderedAccessView, which must never be forwarded.
 //
-// The one measured shape (PR 7066, eugen1763, first retail call) is a raw buffer view: texture_words starts with a
-// desktop D3D12_RESOURCE_DESC (buffer), view_desc with a desktop D3D12_SHADER_RESOURCE_VIEW_DESC (R32_TYPELESS,
-// BUFFER, RAW flag) followed at once by a D3D12_GPU_VIRTUAL_ADDRESS, the console VA slot 133 registered. For that shape
-// and a VA inside a buffer the resource provider knows, the destination gets a raw view of that range: FirstElement
-// (va - resource start) / 4, NumElements the description's Width / 4, cut to the end of the resource. Anything else
-// (a texture, another dimension or format, no RAW flag, a VA no buffer holds, no provider, unreadable words) keeps the
-// PC null view, which a shader reads as zeros, with one log line saying why. Texture shapes are not measured.
-struct SrvWords {
+// For buffers: texture_words holds a desktop D3D12_RESOURCE_DESC (Dimension == BUFFER), and view_desc holds a desktop
+// D3D12_SHADER_RESOURCE_VIEW_DESC / D3D12_UNORDERED_ACCESS_VIEW_DESC followed immediately (+0x28/+0x28) by a
+// D3D12_GPU_VIRTUAL_ADDRESS registered by slot 133 or resolved via resource_provider. Unsupported/unknown shapes write
+// the PC null view (zeros) and log once so no stale descriptor bits survive.
+template <typename ViewDesc>
+struct RawViewWords {
     D3D12_RESOURCE_DESC resource;
-    D3D12_SHADER_RESOURCE_VIEW_DESC view;
+    ViewDesc view;
     D3D12_GPU_VIRTUAL_ADDRESS va;
 };
 
@@ -2646,9 +2645,10 @@ bool readable(std::uint64_t address, std::size_t bytes) {
     return true;
 }
 
-const char* read_srv_words(std::uint64_t texture_words, std::uint64_t view_desc, SrvWords& out) {
+template <typename ViewDesc>
+const char* read_raw_view_words(std::uint64_t texture_words, std::uint64_t view_desc, RawViewWords<ViewDesc>& out) {
     if (!readable(texture_words, sizeof(D3D12_RESOURCE_DESC)) ||
-        !readable(view_desc, sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC) + sizeof(D3D12_GPU_VIRTUAL_ADDRESS)))
+        !readable(view_desc, sizeof(ViewDesc) + sizeof(D3D12_GPU_VIRTUAL_ADDRESS)))
         return "the words are not readable";
     std::memcpy(&out.resource, reinterpret_cast<const void*>(texture_words), sizeof(out.resource));
     std::memcpy(&out.view, reinterpret_cast<const void*>(view_desc), sizeof(out.view));
@@ -2683,28 +2683,179 @@ bool typeless_format(DXGI_FORMAT format) {
     }
 }
 
-void write_null_srv(DeviceProxy* self, std::uint64_t destination) {
+void write_null_srv(DeviceProxy* self, std::uint64_t destination, SIZE_T orig_dest) {
     D3D12_SHADER_RESOURCE_VIEW_DESC null_view{};
     null_view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     null_view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     null_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     null_view.Texture2D.MipLevels = 1;
     self->real->CreateShaderResourceView(nullptr, &null_view, D3D12_CPU_DESCRIPTOR_HANDLE{destination});
+    mirror_title_descriptors(self, orig_dest, 1);
 }
 
-void log_slot70_null(const char* why, std::uint64_t texture_words, std::uint64_t view_desc) {
+void write_null_uav(DeviceProxy* self, std::uint64_t destination, SIZE_T orig_dest) {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC null_view{};
+    null_view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    null_view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    self->real->CreateUnorderedAccessView(nullptr, nullptr, &null_view, D3D12_CPU_DESCRIPTOR_HANDLE{destination});
+    mirror_title_descriptors(self, orig_dest, 1);
+}
+
+void log_raw_view_null(unsigned slot, const char* why, std::uint64_t texture_words, std::uint64_t view_desc) {
     static auto* mutex = new std::mutex;
-    static const char* seen[32];
+    struct SeenKey {
+        unsigned slot;
+        const char* why;
+    };
+    static SeenKey seen[64];
     static unsigned seen_count = 0;
     {
         std::lock_guard lock(*mutex);
         for (unsigned i = 0; i < seen_count; ++i)
-            if (seen[i] == why) return;
+            if (seen[i].slot == slot && seen[i].why == why) return;
         if (seen_count == std::size(seen)) return;
-        seen[seen_count++] = why;
+        seen[seen_count++] = {slot, why};
     }
-    std::fprintf(stderr, "[rt] d3d12_xs: slot 70 writes a null view: %s (args 0x%llx 0x%llx)\n", why,
+    std::fprintf(stderr, "[rt] d3d12_xs: slot %u writes a null view: %s (args 0x%llx 0x%llx)\n", slot, why,
                  static_cast<unsigned long long>(texture_words), static_cast<unsigned long long>(view_desc));
+}
+
+const char* classify_raw_buffer_view(DXGI_FORMAT format, bool raw, std::uint32_t stride, std::uint32_t& element_bytes) {
+    if (raw) {
+        if (format != DXGI_FORMAT_R32_TYPELESS) return "raw view is not R32_TYPELESS";
+        element_bytes = 4;
+        return nullptr;
+    }
+    if (stride != 0) {
+        if (format != DXGI_FORMAT_UNKNOWN) return "structured view has non-UNKNOWN format";
+        element_bytes = stride;
+        return nullptr;
+    }
+    if (typeless_format(format)) return "typed view has typeless format";
+    element_bytes = format_element_bytes(format);
+    if (!element_bytes) return "typed view has unsupported format";
+    return nullptr;
+}
+
+ID3D12Resource* resolve_or_create_raw_texture(DeviceProxy* self, const D3D12_RESOURCE_DESC& resource_desc,
+                                              D3D12_GPU_VIRTUAL_ADDRESS va, bool for_uav, bool& created) {
+    created = false;
+    bool was_detiled = false;
+    ID3D12Resource* tex = find_placed_texture(va, &was_detiled);
+    if (tex) {
+        const D3D12_RESOURCE_DESC existing = tex->GetDesc();
+        const D3D12_RESOURCE_DESC wanted = pc_resource_desc(resource_desc);
+        const bool mips_ok = (wanted.MipLevels == 0) || (existing.MipLevels >= wanted.MipLevels);
+        if (existing.Dimension != wanted.Dimension || existing.Width != wanted.Width ||
+            existing.Height != wanted.Height || existing.DepthOrArraySize != wanted.DepthOrArraySize || !mips_ok) {
+            tex->Release();
+            tex = nullptr;
+            was_detiled = false;
+        } else if (!for_uav && !was_detiled && va &&
+                   !(static_cast<std::uint32_t>(existing.Flags) &
+                     (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) &&
+                   va_prefix_has_nonzero_data(va)) {
+            // The texture was initially created empty (e.g. before DirectStorage populated its pages);
+            // now its pages have data, so upgrade it to a detiled Vulkan texture once.
+            if (auto handler = g_placed_at_va.load(std::memory_order_acquire)) {
+                D3D12_RESOURCE_DESC placed_desc = wanted;
+                placed_desc.Alignment = 0;
+                placed_desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+                    static_cast<std::uint32_t>(placed_desc.Flags) &
+                    ~static_cast<std::uint32_t>(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE));
+                placed_desc.Layout = resource_desc.Layout;
+                ID3D12Resource* upgraded = nullptr;
+                if (SUCCEEDED(handler(self->real, reinterpret_cast<void*>(va), placed_desc,
+                                      6u /* D3D12_BARRIER_LAYOUT_SHADER_RESOURCE */, __uuidof(ID3D12Resource),
+                                      reinterpret_cast<void**>(&upgraded))) &&
+                    upgraded) {
+                    if (resource_is_custom_heap(upgraded)) {
+                        tex->Release();
+                        tex = upgraded;
+                        register_placed_texture(va, tex, true);
+                    } else {
+                        upgraded->Release();
+                        register_placed_texture(va, tex, true);
+                    }
+                } else {
+                    register_placed_texture(va, tex, true);
+                }
+            }
+        }
+    }
+    if (!tex) {
+        D3D12_RESOURCE_DESC pc_res = pc_resource_desc(resource_desc);
+        pc_res.Alignment = 0;
+        if (!for_uav) {
+            pc_res.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+                static_cast<std::uint32_t>(pc_res.Flags) &
+                ~static_cast<std::uint32_t>(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE));
+        }
+        const std::uint32_t barrier_layout =
+            for_uav ? 3u /* D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS */ : 6u /* D3D12_BARRIER_LAYOUT_SHADER_RESOURCE */;
+        const D3D12_RESOURCE_STATES initial_state =
+            for_uav ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+        if (auto handler = g_placed_at_va.load(std::memory_order_acquire); handler && va) {
+            D3D12_RESOURCE_DESC placed_desc = pc_res;
+            placed_desc.Layout = resource_desc.Layout;
+            if (SUCCEEDED(handler(self->real, reinterpret_cast<void*>(va), placed_desc, barrier_layout,
+                                  __uuidof(ID3D12Resource), reinterpret_cast<void**>(&tex))) &&
+                tex) {
+                register_placed_texture(va, tex, resource_is_custom_heap(tex));
+                created = true;
+            }
+        }
+        if (!tex) {
+            const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                             D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+            if (SUCCEEDED(self->real->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &pc_res, initial_state,
+                                                              nullptr, IID_PPV_ARGS(&tex))) &&
+                tex) {
+                register_placed_texture(va, tex, false);
+                created = true;
+            }
+        }
+    }
+    return tex;
+}
+
+bool resolve_raw_buffer_range(DeviceProxy* self, D3D12_GPU_VIRTUAL_ADDRESS va, std::uint64_t width,
+                              std::uint32_t element_bytes, std::uint64_t view_first_element,
+                              ID3D12Resource*& out_resource, std::uint64_t& out_first_element, UINT& out_elements,
+                              const char*& out_why) {
+    out_resource = nullptr;
+    out_first_element = 0;
+    out_elements = 0;
+    out_why = nullptr;
+    if (view_first_element > (std::numeric_limits<std::uint64_t>::max)() / element_bytes) {
+        out_why = "address or width is not element-aligned or too large";
+        return false;
+    }
+    const std::uint64_t first_bytes = view_first_element * element_bytes;
+    if (va > (std::numeric_limits<std::uint64_t>::max)() - first_bytes) {
+        out_why = "address or width is not element-aligned or too large";
+        return false;
+    }
+    const std::uint64_t effective_va = va + first_bytes;
+    std::uint64_t start = 0, size = 0;
+    ID3D12Resource* resource = self->resource_provider(self->real, effective_va, width, &start, &size);
+    if (!resource || effective_va < start || effective_va - start >= size) {
+        if (resource) resource->Release();
+        out_why = "no buffer holds the address";
+        return false;
+    }
+    const std::uint64_t offset = effective_va - start;
+    const std::uint64_t elements = std::min<std::uint64_t>(width, size - offset) / element_bytes;
+    if (offset % element_bytes || !elements || elements > UINT32_MAX) {
+        resource->Release();
+        out_why = "address or width is not element-aligned or too large";
+        return false;
+    }
+    out_resource = resource;
+    out_first_element = offset / element_bytes;
+    out_elements = static_cast<UINT>(elements);
+    return true;
 }
 
 void proxy_create_srv_from_raw_x(DeviceProxy* self, std::uint64_t texture_words, std::uint64_t view_desc,
@@ -2715,90 +2866,15 @@ void proxy_create_srv_from_raw_x(DeviceProxy* self, std::uint64_t texture_words,
     const SIZE_T orig_dest = static_cast<SIZE_T>(destination);
     destination = translate_cpu_handle(self, D3D12_CPU_DESCRIPTOR_HANDLE{orig_dest}).ptr;
 
-    SrvWords shape{};
-    const char* why = read_srv_words(texture_words, view_desc, shape);
+    RawViewWords<D3D12_SHADER_RESOURCE_VIEW_DESC> shape{};
+    const char* why = read_raw_view_words(texture_words, view_desc, shape);
     if (!why) {
         if (shape.resource.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-            bool was_detiled = false;
-            ID3D12Resource* tex = find_placed_texture(shape.va, &was_detiled);
-            if (tex) {
-                const D3D12_RESOURCE_DESC existing = tex->GetDesc();
-                const D3D12_RESOURCE_DESC wanted = pc_resource_desc(shape.resource);
-                const bool mips_ok = (wanted.MipLevels == 0) || (existing.MipLevels >= wanted.MipLevels);
-                if (existing.Dimension != wanted.Dimension || existing.Width != wanted.Width ||
-                    existing.Height != wanted.Height || existing.DepthOrArraySize != wanted.DepthOrArraySize ||
-                    !mips_ok) {
-                    tex->Release();
-                    tex = nullptr;
-                    was_detiled = false;
-                } else if (!was_detiled && shape.va &&
-                           !(static_cast<std::uint32_t>(existing.Flags) &
-                             (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
-                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) &&
-                           va_prefix_has_nonzero_data(shape.va)) {
-                    // The texture was initially created empty (e.g. before DirectStorage populated its pages);
-                    // now its pages have data, so upgrade it to a detiled Vulkan texture once.
-                    if (auto handler = g_placed_at_va.load(std::memory_order_acquire)) {
-                        D3D12_RESOURCE_DESC placed_desc = wanted;
-                        placed_desc.Alignment = 0;
-                        placed_desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
-                            static_cast<std::uint32_t>(placed_desc.Flags) &
-                            ~static_cast<std::uint32_t>(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE));
-                        placed_desc.Layout = shape.resource.Layout;
-                        ID3D12Resource* upgraded = nullptr;
-                        if (SUCCEEDED(handler(self->real, reinterpret_cast<void*>(shape.va), placed_desc,
-                                              6u /* D3D12_BARRIER_LAYOUT_SHADER_RESOURCE */, __uuidof(ID3D12Resource),
-                                              reinterpret_cast<void**>(&upgraded))) &&
-                            upgraded) {
-                            if (resource_is_custom_heap(upgraded)) {
-                                tex->Release();
-                                tex = upgraded;
-                                register_placed_texture(shape.va, tex, true);
-                            } else {
-                                upgraded->Release();
-                                register_placed_texture(shape.va, tex, true);
-                            }
-                        } else {
-                            register_placed_texture(shape.va, tex, true);
-                        }
-                    }
-                }
-            }
             bool created = false;
-            if (!tex) {
-                D3D12_RESOURCE_DESC pc_res = pc_resource_desc(shape.resource);
-                pc_res.Alignment = 0;
-                pc_res.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
-                    static_cast<std::uint32_t>(pc_res.Flags) & ~static_cast<std::uint32_t>(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE));
-                if (auto handler = g_placed_at_va.load(std::memory_order_acquire); handler && shape.va) {
-                    D3D12_RESOURCE_DESC placed_desc = pc_res;
-                    placed_desc.Layout = shape.resource.Layout;
-                    if (SUCCEEDED(handler(self->real, reinterpret_cast<void*>(shape.va), placed_desc,
-                                          6u /* D3D12_BARRIER_LAYOUT_SHADER_RESOURCE */, __uuidof(ID3D12Resource),
-                                          reinterpret_cast<void**>(&tex))) &&
-                        tex) {
-                        register_placed_texture(shape.va, tex, resource_is_custom_heap(tex));
-                        created = true;
-                    }
-                }
-                if (!tex) {
-                    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-                                                     D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
-                    if (SUCCEEDED(self->real->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &pc_res,
-                                                                      D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, nullptr,
-                                                                      IID_PPV_ARGS(&tex))) &&
-                        tex) {
-                        register_placed_texture(shape.va, tex, false);
-                        created = true;
-                    }
-                }
-            }
-            if (tex) {
+            if (ID3D12Resource* tex =
+                    resolve_or_create_raw_texture(self, shape.resource, shape.va, false, created)) {
                 D3D12_SHADER_RESOURCE_VIEW_DESC view = shape.view;
-                const auto vf = static_cast<std::uint32_t>(view.Format);
-                if (vf == 118 || vf == 119) view.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-                else if (vf == 120) view.Format = DXGI_FORMAT_X24_TYPELESS_G8_UINT;
-                else if (vf == 116 || vf == 117) view.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                view.Format = clean_xbox_srv_format(view.Format);
                 self->real->CreateShaderResourceView(tex, &view, D3D12_CPU_DESCRIPTOR_HANDLE{destination});
                 mirror_title_descriptors(self, orig_dest, 1);
                 tex->Release();
@@ -2822,62 +2898,34 @@ void proxy_create_srv_from_raw_x(DeviceProxy* self, std::uint64_t texture_words,
             why = "no resource provider";
     }
     if (why) {
-        log_slot70_null(why, texture_words, view_desc);
-        write_null_srv(self, destination);
+        log_raw_view_null(70, why, texture_words, view_desc);
+        write_null_srv(self, destination, orig_dest);
         return;
     }
     const bool raw = (shape.view.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
     const bool structured = !raw && shape.view.Buffer.StructureByteStride != 0;
     std::uint32_t element_bytes = 0;
-    if (raw) {
-        if (shape.view.Format != DXGI_FORMAT_R32_TYPELESS) {
-            log_slot70_null("raw view is not R32_TYPELESS", texture_words, view_desc);
-            write_null_srv(self, destination);
-            return;
-        }
-        element_bytes = 4;
-    } else if (structured) {
-        if (shape.view.Format != DXGI_FORMAT_UNKNOWN) {
-            log_slot70_null("structured view has non-UNKNOWN format", texture_words, view_desc);
-            write_null_srv(self, destination);
-            return;
-        }
-        element_bytes = shape.view.Buffer.StructureByteStride;
-    } else {
-        if (typeless_format(shape.view.Format)) {
-            log_slot70_null("typed view has typeless format", texture_words, view_desc);
-            write_null_srv(self, destination);
-            return;
-        }
-        element_bytes = format_element_bytes(shape.view.Format);
-        if (!element_bytes) {
-            log_slot70_null("typed view has unsupported format", texture_words, view_desc);
-            write_null_srv(self, destination);
-            return;
-        }
-    }
-    std::uint64_t start = 0, size = 0;
-    ID3D12Resource* resource = self->resource_provider(self->real, shape.va, shape.resource.Width, &start, &size);
-    if (!resource || shape.va < start || shape.va - start >= size) {
-        if (resource) resource->Release();
-        log_slot70_null("no buffer holds the address", texture_words, view_desc);
-        write_null_srv(self, destination);
+    if (const char* err = classify_raw_buffer_view(shape.view.Format, raw, shape.view.Buffer.StructureByteStride,
+                                                   element_bytes)) {
+        log_raw_view_null(70, err, texture_words, view_desc);
+        write_null_srv(self, destination, orig_dest);
         return;
     }
-    const std::uint64_t offset = shape.va - start;
-    const std::uint64_t elements = std::min<std::uint64_t>(shape.resource.Width, size - offset) / element_bytes;
-    if (offset % element_bytes || !elements || elements > UINT32_MAX) {
-        resource->Release();
-        log_slot70_null("address or width is not element-aligned or too large", texture_words, view_desc);
-        write_null_srv(self, destination);
+    ID3D12Resource* resource = nullptr;
+    std::uint64_t first_element = 0;
+    UINT num_elements = 0;
+    if (!resolve_raw_buffer_range(self, shape.va, shape.resource.Width, element_bytes, shape.view.Buffer.FirstElement,
+                                  resource, first_element, num_elements, why)) {
+        log_raw_view_null(70, why, texture_words, view_desc);
+        write_null_srv(self, destination, orig_dest);
         return;
     }
     D3D12_SHADER_RESOURCE_VIEW_DESC view{};
     view.Format = shape.view.Format;
     view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     view.Shader4ComponentMapping = shape.view.Shader4ComponentMapping;
-    view.Buffer.FirstElement = offset / element_bytes;
-    view.Buffer.NumElements = static_cast<UINT>(elements);
+    view.Buffer.FirstElement = first_element;
+    view.Buffer.NumElements = num_elements;
     view.Buffer.StructureByteStride = structured ? element_bytes : 0;
     view.Buffer.Flags = raw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
     self->real->CreateShaderResourceView(resource, &view, D3D12_CPU_DESCRIPTOR_HANDLE{destination});
@@ -2887,6 +2935,90 @@ void proxy_create_srv_from_raw_x(DeviceProxy* self, std::uint64_t texture_words,
     auto& flag = raw ? logged_raw : (structured ? logged_struct : logged_typed);
     if (first_call(flag))
         std::fprintf(stderr, "[rt] d3d12_xs: slot 70 wrote a %s buffer view (fmt=%u stride=%u va=0x%llx first=%llu count=%u)\n",
+                     raw ? "raw" : (structured ? "structured" : "typed"), unsigned(view.Format),
+                     unsigned(element_bytes), static_cast<unsigned long long>(shape.va),
+                     static_cast<unsigned long long>(view.Buffer.FirstElement), view.Buffer.NumElements);
+}
+
+void proxy_create_uav_from_raw_x(DeviceProxy* self, std::uint64_t texture_words, std::uint64_t view_desc,
+                                 std::uint64_t destination) {
+    note_slot(71);
+    log_xbox_route_once(71, "CreateUnorderedAccessView from raw words", texture_words, view_desc, destination, 0, 0);
+    if (!destination) return;
+    const SIZE_T orig_dest = static_cast<SIZE_T>(destination);
+    destination = translate_cpu_handle(self, D3D12_CPU_DESCRIPTOR_HANDLE{orig_dest}).ptr;
+
+    RawViewWords<D3D12_UNORDERED_ACCESS_VIEW_DESC> shape{};
+    const char* why = read_raw_view_words(texture_words, view_desc, shape);
+    if (!why) {
+        if (shape.resource.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            bool created = false;
+            if (ID3D12Resource* tex =
+                    resolve_or_create_raw_texture(self, shape.resource, shape.va, true, created)) {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC view = shape.view;
+                view.Format = clean_xbox_uav_format(view.Format);
+                self->real->CreateUnorderedAccessView(tex, nullptr, &view, D3D12_CPU_DESCRIPTOR_HANDLE{destination});
+                mirror_title_descriptors(self, orig_dest, 1);
+                tex->Release();
+                static std::atomic<int> tex_ok{0};
+                const int n = tex_ok.fetch_add(1, std::memory_order_relaxed);
+                if (n < 10)
+                    std::fprintf(stderr,
+                                 "[rt] diag: slot 71 TEX OK #%d (%s) %llux%ux%u fmt=%d view_dim=%d va=0x%llx\n",
+                                 n, created ? "lazy" : "placed",
+                                 static_cast<unsigned long long>(shape.resource.Width), shape.resource.Height,
+                                 unsigned(shape.resource.DepthOrArraySize), int(view.Format),
+                                 int(view.ViewDimension), static_cast<unsigned long long>(shape.va));
+                return;
+            }
+            why = "a texture description (could not resolve or create texture)";
+        } else if (shape.view.ViewDimension != D3D12_UAV_DIMENSION_BUFFER)
+            why = "arg2 is not a buffer view";
+        else if (!shape.resource.Width)
+            why = "no width";
+        else if (shape.view.Buffer.CounterOffsetInBytes != 0)
+            why = "counter view is not supported";
+        else if (!self->resource_provider)
+            why = "no resource provider";
+    }
+    if (why) {
+        log_raw_view_null(71, why, texture_words, view_desc);
+        write_null_uav(self, destination, orig_dest);
+        return;
+    }
+    const bool raw = (shape.view.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
+    const bool structured = !raw && shape.view.Buffer.StructureByteStride != 0;
+    std::uint32_t element_bytes = 0;
+    if (const char* err = classify_raw_buffer_view(shape.view.Format, raw, shape.view.Buffer.StructureByteStride,
+                                                   element_bytes)) {
+        log_raw_view_null(71, err, texture_words, view_desc);
+        write_null_uav(self, destination, orig_dest);
+        return;
+    }
+    ID3D12Resource* resource = nullptr;
+    std::uint64_t first_element = 0;
+    UINT num_elements = 0;
+    if (!resolve_raw_buffer_range(self, shape.va, shape.resource.Width, element_bytes, shape.view.Buffer.FirstElement,
+                                  resource, first_element, num_elements, why)) {
+        log_raw_view_null(71, why, texture_words, view_desc);
+        write_null_uav(self, destination, orig_dest);
+        return;
+    }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+    view.Format = shape.view.Format;
+    view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    view.Buffer.FirstElement = first_element;
+    view.Buffer.NumElements = num_elements;
+    view.Buffer.StructureByteStride = structured ? element_bytes : 0;
+    view.Buffer.CounterOffsetInBytes = 0;
+    view.Buffer.Flags = raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
+    self->real->CreateUnorderedAccessView(resource, nullptr, &view, D3D12_CPU_DESCRIPTOR_HANDLE{destination});
+    mirror_title_descriptors(self, orig_dest, 1);
+    resource->Release();
+    static std::atomic<bool> logged_raw{false}, logged_typed{false}, logged_struct{false};
+    auto& flag = raw ? logged_raw : (structured ? logged_struct : logged_typed);
+    if (first_call(flag))
+        std::fprintf(stderr, "[rt] d3d12_xs: slot 71 wrote a %s buffer view (fmt=%u stride=%u va=0x%llx first=%llu count=%u)\n",
                      raw ? "raw" : (structured ? "structured" : "typed"), unsigned(view.Format),
                      unsigned(element_bytes), static_cast<unsigned long long>(shape.va),
                      static_cast<unsigned long long>(view.Buffer.FirstElement), view.Buffer.NumElements);
@@ -3078,7 +3210,17 @@ void proxy_create_cbv(DeviceProxy* self, const D3D12_CONSTANT_BUFFER_VIEW_DESC* 
 void proxy_create_srv(DeviceProxy* self, ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                       D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     note_slot(18);
-    self->real->CreateShaderResourceView(resource, desc, translate_cpu_handle(self, dest));
+    D3D12_SHADER_RESOURCE_VIEW_DESC clean_desc{};
+    const D3D12_SHADER_RESOURCE_VIEW_DESC* forwarded = desc;
+    if (desc && reinterpret_cast<std::uintptr_t>(desc) >= 0x10000) {
+        const DXGI_FORMAT clean_fmt = clean_xbox_srv_format(desc->Format);
+        if (clean_fmt != desc->Format) {
+            clean_desc = *desc;
+            clean_desc.Format = clean_fmt;
+            forwarded = &clean_desc;
+        }
+    }
+    self->real->CreateShaderResourceView(resource, forwarded, translate_cpu_handle(self, dest));
     mirror_title_descriptors(self, dest.ptr, 1);
 }
 
@@ -3092,14 +3234,34 @@ void proxy_create_uav(DeviceProxy* self, ID3D12Resource* resource, ID3D12Resourc
 void proxy_create_rtv(DeviceProxy* self, ID3D12Resource* resource, const D3D12_RENDER_TARGET_VIEW_DESC* desc,
                       D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     note_slot(20);
-    self->real->CreateRenderTargetView(resource, desc, translate_cpu_handle(self, dest));
+    D3D12_RENDER_TARGET_VIEW_DESC clean_desc{};
+    const D3D12_RENDER_TARGET_VIEW_DESC* forwarded = desc;
+    if (desc && reinterpret_cast<std::uintptr_t>(desc) >= 0x10000) {
+        const DXGI_FORMAT clean_fmt = clean_xbox_rtv_format(desc->Format);
+        if (clean_fmt != desc->Format) {
+            clean_desc = *desc;
+            clean_desc.Format = clean_fmt;
+            forwarded = &clean_desc;
+        }
+    }
+    self->real->CreateRenderTargetView(resource, forwarded, translate_cpu_handle(self, dest));
     mirror_title_descriptors(self, dest.ptr, 1);
 }
 
 void proxy_create_dsv(DeviceProxy* self, ID3D12Resource* resource, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
                       D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     note_slot(21);
-    self->real->CreateDepthStencilView(resource, desc, translate_cpu_handle(self, dest));
+    D3D12_DEPTH_STENCIL_VIEW_DESC clean_desc{};
+    const D3D12_DEPTH_STENCIL_VIEW_DESC* forwarded = desc;
+    if (desc && reinterpret_cast<std::uintptr_t>(desc) >= 0x10000) {
+        const DXGI_FORMAT clean_fmt = clean_xbox_dsv_format(desc->Format);
+        if (clean_fmt != desc->Format) {
+            clean_desc = *desc;
+            clean_desc.Format = clean_fmt;
+            forwarded = &clean_desc;
+        }
+    }
+    self->real->CreateDepthStencilView(resource, forwarded, translate_cpu_handle(self, dest));
     mirror_title_descriptors(self, dest.ptr, 1);
 }
 
@@ -3447,6 +3609,9 @@ HRESULT proxy_create_resource(DeviceProxy* self, const D3D12_HEAP_PROPERTIES* he
     // resources take ROW_MAJOR for buffers and UNKNOWN for everything else, so the word is ignored and replaced.
     D3D12_RESOURCE_DESC pc_desc = *xbox_desc;
     const auto xbox_layout = static_cast<std::uint32_t>(pc_desc.Layout);
+    const auto raw_fmt = static_cast<std::uint32_t>(pc_desc.Format);
+    if (raw_fmt >= 118 && raw_fmt <= 120) pc_desc.Format = DXGI_FORMAT_R24G8_TYPELESS;
+    else if (raw_fmt == 116 || raw_fmt == 117) pc_desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     pc_desc.Layout = pc_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR
                                                                          : D3D12_TEXTURE_LAYOUT_UNKNOWN;
     // A console depth-stencil texture may allow unordered access; the PC one may not (without_depth_stencil_uav, the
@@ -3460,8 +3625,13 @@ HRESULT proxy_create_resource(DeviceProxy* self, const D3D12_HEAP_PROPERTIES* he
                      "[rt] d3d12_xs: slot 76 resource: dimension=%d xbox layout=0x%x -> PC layout=0x%x\n",
                      static_cast<int>(pc_desc.Dimension), xbox_layout, static_cast<unsigned>(pc_desc.Layout));
     }
+    D3D12_CLEAR_VALUE clear_copy{};
+    const D3D12_CLEAR_VALUE* clear =
+        clear_value && reinterpret_cast<std::uintptr_t>(clear_value) >= 0x10000
+            ? clean_xbox_clear_value(clear_value, pc_desc.Format, clear_copy)
+            : clear_value;
     const HRESULT hr = self->real->CreateCommittedResource(heap_properties, heap_flags, &pc_desc, initial_state,
-                                                           clear_value, *riid, out);
+                                                           clear, *riid, out);
     if (SUCCEEDED(hr)) lease_title_resource_memory(self, *out, pc_desc);
     return hr;
 }
@@ -3542,10 +3712,16 @@ HRESULT proxy_create_committed_resource3_x(DeviceProxy* self, std::uint64_t heap
 #endif
     if (!device10) return E_NOTIMPL;
     const auto create = reinterpret_cast<Fn>((*reinterpret_cast<void***>(device10))[kPcCreateCommittedResource3]);
+    D3D12_CLEAR_VALUE clear_copy{};
+    const D3D12_CLEAR_VALUE* clear =
+        clear_word >= 0x10000
+            ? clean_xbox_clear_value(reinterpret_cast<const D3D12_CLEAR_VALUE*>(clear_word), pc_desc.Format,
+                                     clear_copy)
+            : reinterpret_cast<const D3D12_CLEAR_VALUE*>(clear_word);
     const HRESULT hr =
         create(static_cast<ID3D12Device*>(device10), reinterpret_cast<const D3D12_HEAP_PROPERTIES*>(heap_word),
                static_cast<D3D12_HEAP_FLAGS>(static_cast<std::uint32_t>(heap_flags)), &pc_desc,
-               static_cast<std::uint32_t>(layout_word), reinterpret_cast<const D3D12_CLEAR_VALUE*>(clear_word),
+               static_cast<std::uint32_t>(layout_word), clear,
                reinterpret_cast<ID3D12ProtectedResourceSession*>(session_word),
                static_cast<std::uint32_t>(castable_count), reinterpret_cast<const DXGI_FORMAT*>(castable_formats), riid,
                out);
@@ -3654,19 +3830,8 @@ HRESULT proxy_create_placed_resource_x(DeviceProxy* self, std::uint64_t va, cons
     const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
                                      D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
     D3D12_CLEAR_VALUE clear_copy{};
-    const D3D12_CLEAR_VALUE* clear = nullptr;
-    if (clearable && clear_value) {
-        clear_copy = *clear_value;
-        const auto cf = static_cast<std::uint32_t>(clear_copy.Format);
-        if (cf >= 118 && cf <= 120) clear_copy.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
-        else if (cf == 116 || cf == 117) clear_copy.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        else if (cf == 67 && pc_desc.Format == DXGI_FORMAT_R11G11B10_FLOAT) clear_copy.Format = DXGI_FORMAT_R11G11B10_FLOAT;
-        else if ((cf == 85 || cf == 86 || cf == 115) && pc_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM)
-            clear_copy.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        else if (cf == 88 && pc_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM)
-            clear_copy.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        clear = &clear_copy;
-    }
+    const D3D12_CLEAR_VALUE* clear =
+        clearable && clear_value ? clean_xbox_clear_value(clear_value, pc_desc.Format, clear_copy) : nullptr;
     std::uint32_t adj_layout = initial_state;
     if (!buffer && adj_layout == 3u && !(pc_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
         adj_layout = (pc_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ? 4u : 0xFFFFFFFFu;
@@ -3693,8 +3858,8 @@ HRESULT proxy_create_placed_resource_x(DeviceProxy* self, std::uint64_t va, cons
                                                legacy_state_for_layout(adj_layout, buffer), clear, *riid, out);
 }
 
-// The Xbox routes at their configured indices. Returns false when `slot` is none of them. Slot 70 asks too, because an
-// override that moves a route onto 70 must win over the built-in 70 handler.
+// The Xbox routes at their configured indices. Returns false when `slot` is none of them. Slots 70/71 ask too,
+// because an override that moves a route onto 70/71 must win over the built-in raw-view handlers.
 bool route_xbox_device_slot(DeviceProxy* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,
                             std::uint64_t a4, std::uint64_t a5, std::uint64_t& result) {
     const XboxDeviceSlotRoutes& routes = xbox_device_slot_routes();
@@ -3740,6 +3905,228 @@ std::uint64_t proxy_slot74(std::uint64_t a1, std::uint64_t a2, std::uint64_t a3)
     return hr_to_u64(S_OK);
 }
 
+// Translate Xbox D3D12XBOX_PIPELINE_STATE_SUBOBJECT_TYPE streams into PC ID3D12Device2::CreatePipelineState
+// streams: Xbox puts AS=23 and MS=24 (vs PC AS=24 and MS=25), Xbox options/limits at 25..29 (stripped), and
+// DEPTH_STENCIL2/RASTERIZER1/RASTERIZER2 at 100..102 (vs PC 26..28). Also maps Xbox DSV/RTV formats 116..120.
+enum class PipelineStreamTranslation { translated, forward_raw, invalid_arg };
+
+PipelineStreamTranslation translate_xbox_pipeline_stream(const D3D12_PIPELINE_STATE_STREAM_DESC& in,
+                                                         std::vector<std::uint64_t>& storage,
+                                                         D3D12_PIPELINE_STATE_STREAM_DESC& out_desc) {
+    if (!in.pPipelineStateSubobjectStream || !in.SizeInBytes) return PipelineStreamTranslation::forward_raw;
+    const auto* base = static_cast<const std::uint8_t*>(in.pPipelineStateSubobjectStream);
+    const std::size_t in_size = in.SizeInBytes;
+    const auto round_up = [](std::size_t v, std::size_t a) { return (v + a - 1) / a * a; };
+
+    storage.clear();
+    storage.reserve(in_size / sizeof(std::uint64_t) + 4);
+    std::uint32_t stripped_seen = 0;  // bits 0..4 for Xbox subobjects 25..29
+    std::size_t at = 0;
+    bool changed = false;
+
+    const auto emit_pc = [&](std::uint32_t pc_type, std::size_t align, const void* payload_ptr,
+                             std::size_t size_bytes) {
+        const std::size_t out_at = storage.size() * sizeof(std::uint64_t);
+        const std::size_t out_payload = round_up(out_at + sizeof(std::uint32_t), align);
+        const std::size_t out_next = round_up(out_payload + size_bytes, sizeof(void*));
+        storage.resize(out_next / sizeof(std::uint64_t), 0);
+        auto* dst = reinterpret_cast<std::uint8_t*>(storage.data());
+        std::memcpy(dst + out_at, &pc_type, sizeof(pc_type));
+        std::memcpy(dst + out_payload, payload_ptr, size_bytes);
+    };
+
+    const auto read_raw = [&](std::size_t align, std::size_t size_bytes, const std::uint8_t*& ptr) -> bool {
+        const std::size_t payload = round_up(at + sizeof(std::uint32_t), align);
+        if (payload > in_size || in_size - payload < size_bytes) return false;
+        ptr = base + payload;
+        at = round_up(payload + size_bytes, sizeof(void*));
+        return true;
+    };
+
+    while (at < in_size) {
+        if (in_size - at < sizeof(std::uint32_t)) return PipelineStreamTranslation::forward_raw;
+        std::uint32_t xbox_type = 0;
+        std::memcpy(&xbox_type, base + at, sizeof(xbox_type));
+
+        const std::uint8_t* ptr = nullptr;
+        auto copy_pc = [&](auto tag, std::uint32_t pc_type) -> bool {
+            using T = decltype(tag);
+            if (!read_raw(alignof(T), sizeof(T), ptr)) return false;
+            emit_pc(pc_type, alignof(T), ptr, sizeof(T));
+            return true;
+        };
+
+        bool ok = true;
+        switch (xbox_type) {
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE:
+                ok = copy_pc(static_cast<ID3D12RootSignature*>(nullptr), xbox_type);
+                break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS:
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS:
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS:
+                ok = copy_pc(D3D12_SHADER_BYTECODE{}, xbox_type);
+                break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT:
+                ok = copy_pc(D3D12_STREAM_OUTPUT_DESC{}, xbox_type);
+                break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND:
+                ok = copy_pc(D3D12_BLEND_DESC{}, xbox_type);
+                break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK:
+                ok = copy_pc(UINT{}, xbox_type);
+                break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER:
+                ok = copy_pc(D3D12_RASTERIZER_DESC{}, xbox_type);
+                break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL:
+                ok = copy_pc(D3D12_DEPTH_STENCIL_DESC{}, xbox_type);
+                break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:
+                ok = copy_pc(D3D12_INPUT_LAYOUT_DESC{}, xbox_type);
+                break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE:
+                ok = copy_pc(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE{}, xbox_type);
+                break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY:
+                ok = copy_pc(D3D12_PRIMITIVE_TOPOLOGY_TYPE{}, xbox_type);
+                break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS: {
+                if (!read_raw(alignof(D3D12_RT_FORMAT_ARRAY), sizeof(D3D12_RT_FORMAT_ARRAY), ptr)) return PipelineStreamTranslation::forward_raw;
+                D3D12_RT_FORMAT_ARRAY rts{};
+                std::memcpy(&rts, ptr, sizeof(rts));
+                const UINT n = (std::min)(rts.NumRenderTargets, UINT(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
+                for (UINT i = 0; i < n; ++i) {
+                    const DXGI_FORMAT clean = clean_xbox_rtv_format(rts.RTFormats[i]);
+                    if (clean != rts.RTFormats[i]) {
+                        rts.RTFormats[i] = clean;
+                        changed = true;
+                    }
+                }
+                emit_pc(xbox_type, alignof(D3D12_RT_FORMAT_ARRAY), &rts, sizeof(rts));
+                break;
+            }
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT: {
+                if (!read_raw(alignof(DXGI_FORMAT), sizeof(DXGI_FORMAT), ptr)) return PipelineStreamTranslation::forward_raw;
+                DXGI_FORMAT dsv{};
+                std::memcpy(&dsv, ptr, sizeof(dsv));
+                const DXGI_FORMAT clean = clean_xbox_dsv_format(dsv);
+                if (clean != dsv) changed = true;
+                emit_pc(xbox_type, alignof(DXGI_FORMAT), &clean, sizeof(clean));
+                break;
+            }
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC:
+                ok = copy_pc(DXGI_SAMPLE_DESC{}, xbox_type);
+                break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK:
+                ok = copy_pc(UINT{}, xbox_type);
+                break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO:
+                ok = copy_pc(D3D12_CACHED_PIPELINE_STATE{}, xbox_type);
+                break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS:
+                ok = copy_pc(D3D12_PIPELINE_STATE_FLAGS{}, xbox_type);
+                break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1:
+                ok = copy_pc(D3D12_DEPTH_STENCIL_DESC1{}, xbox_type);
+                break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING:
+                ok = copy_pc(D3D12_VIEW_INSTANCING_DESC{}, xbox_type);
+                break;
+            case 23:  // Xbox AS -> PC AS (24)
+                ok = copy_pc(D3D12_SHADER_BYTECODE{}, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS);
+                changed = true;
+                break;
+            case 24:  // Xbox MS -> PC MS (25)
+                ok = copy_pc(D3D12_SHADER_BYTECODE{}, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS);
+                changed = true;
+                break;
+            case 25:  // D3D12XBOX_PIXEL_SHADER_OPTIONS_DESC (8 enums = 32 B, align 4)
+            case 26:  // D3D12XBOX_DEPTH_STENCIL_OPTIONS_DESC (4 BOOLs + 6 UINT8s = 24 B, align 4)
+            case 27:  // D3D12XBOX_GRAPHICS_SHADER_LIMITS_DESC (15 UINTs/enums = 60 B, align 4)
+            case 28:  // D3D12XBOX_TESSELLATION_PARAMETERS_DESC (3 DWORDs = 12 B, align 4)
+            case 29: {  // D3D12XBOX_COMPUTE_SHADER_LIMITS_DESC (6 UINTs/enums = 24 B, align 4)
+                static constexpr std::size_t kSizes[5] = {32, 24, 60, 12, 24};
+                const std::uint32_t bit = 1u << (xbox_type - 25u);
+                if (stripped_seen & bit) return PipelineStreamTranslation::invalid_arg;
+                stripped_seen |= bit;
+                if (!read_raw(4, kSizes[xbox_type - 25u], ptr)) return PipelineStreamTranslation::forward_raw;
+                if (xbox_type == 26) {
+                    BOOL flags[3]{};
+                    std::memcpy(flags, ptr, sizeof(flags));
+                    if (flags[0] || flags[1] || flags[2]) {
+                        static std::atomic<bool> logged_ds_opts{false};
+                        if (first_call(logged_ds_opts))
+                            std::fprintf(stderr,
+                                         "[rt] d3d12_xs: Xbox DEPTH_STENCIL_OPTIONS stripped (BackFaceDisable=%d "
+                                         "ColorOnDepthFail=%d ColorOnDepthPassDisable=%d)\n",
+                                         int(flags[0]), int(flags[1]), int(flags[2]));
+                    }
+                }
+                changed = true;
+                break;
+            }
+            case 100:  // Xbox DEPTH_STENCIL2 -> PC DEPTH_STENCIL2 (26)
+                ok = copy_pc(D3D12_DEPTH_STENCIL_DESC2{}, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2);
+                changed = true;
+                break;
+            case 101:  // Xbox RASTERIZER1 -> PC RASTERIZER1 (27)
+                ok = copy_pc(D3D12_RASTERIZER_DESC1{}, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1);
+                changed = true;
+                break;
+            case 102:  // Xbox RASTERIZER2 -> PC RASTERIZER2 (28)
+                ok = copy_pc(D3D12_RASTERIZER_DESC2{}, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2);
+                changed = true;
+                break;
+            default: {
+                static std::atomic<bool> logged_unknown{false};
+                if (first_call(logged_unknown))
+                    std::fprintf(stderr, "[rt] d3d12_xs: slot 86 unknown Xbox subobject type %u forwarded raw\n",
+                                 xbox_type);
+                return PipelineStreamTranslation::forward_raw;
+            }
+        }
+        if (!ok) return PipelineStreamTranslation::forward_raw;
+    }
+
+    if (!changed) return PipelineStreamTranslation::forward_raw;
+    if (storage.empty()) return PipelineStreamTranslation::invalid_arg;
+    static std::atomic<bool> logged_translated{false};
+    if (first_call(logged_translated))
+        std::fprintf(stderr, "[rt] d3d12_xs: slot 86 translated Xbox pipeline stream to PC subobject IDs\n");
+    out_desc.SizeInBytes = storage.size() * sizeof(std::uint64_t);
+    out_desc.pPipelineStateSubobjectStream = storage.data();
+    return PipelineStreamTranslation::translated;
+}
+
+HRESULT proxy_create_committed_resource(DeviceProxy* self, std::uint64_t heap_word, std::uint64_t heap_flags,
+                                        std::uint64_t desc_word, std::uint64_t initial_state,
+                                        std::uint64_t clear_word, std::uint64_t riid_word, std::uint64_t out_word) {
+    note_slot(27);
+    const auto* xbox_desc = desc_word >= 0x10000 ? reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc_word) : nullptr;
+    D3D12_RESOURCE_DESC pc_desc{};
+    D3D12_CLEAR_VALUE clear_copy{};
+    if (xbox_desc) {
+        pc_desc = pc_resource_desc(*xbox_desc);
+        if (static_cast<std::uint32_t>(xbox_desc->Flags) & kPcResourceFlagUseTightAlignment)
+            pc_desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(static_cast<std::uint32_t>(pc_desc.Flags) |
+                                                              kPcResourceFlagUseTightAlignment);
+        desc_word = reinterpret_cast<std::uint64_t>(&pc_desc);
+    }
+    if (clear_word >= 0x10000) {
+        const auto* clean_clear = clean_xbox_clear_value(
+            reinterpret_cast<const D3D12_CLEAR_VALUE*>(clear_word), xbox_desc ? pc_desc.Format : DXGI_FORMAT_UNKNOWN,
+            clear_copy);
+        clear_word = reinterpret_cast<std::uint64_t>(clean_clear);
+    }
+    using Fn = HRESULT(WINAPI*)(ID3D12Device*, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
+                                std::uint64_t, std::uint64_t, std::uint64_t);
+    return reinterpret_cast<Fn>(self->real_vtable[27])(self->real, heap_word, heap_flags, desc_word, initial_state,
+                                                       clear_word, riid_word, out_word);
+}
+
 // Xbox slot 86: CreatePipelineState(desc, riid, out), forwarded to PC ID3D12Device2::CreatePipelineState (PC slot 47).
 HRESULT proxy_create_pipeline_state(DeviceProxy* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, const IID* riid,
                                     void** out) {
@@ -3747,8 +4134,17 @@ HRESULT proxy_create_pipeline_state(DeviceProxy* self, const D3D12_PIPELINE_STAT
     if (out) *out = nullptr;
     if (self->slot_count <= 47) return refuse_beyond_device(86, self->slot_count);  // predates ID3D12Device2
     if (!riid) return E_POINTER;
+    std::vector<std::uint64_t> translated_words;
+    D3D12_PIPELINE_STATE_STREAM_DESC translated_desc{};
+    const D3D12_PIPELINE_STATE_STREAM_DESC* forwarded = desc;
+    if (desc) {
+        const PipelineStreamTranslation status =
+            translate_xbox_pipeline_stream(*desc, translated_words, translated_desc);
+        if (status == PipelineStreamTranslation::invalid_arg) return E_INVALIDARG;
+        if (status == PipelineStreamTranslation::translated) forwarded = &translated_desc;
+    }
     using Fn = HRESULT(WINAPI*)(ID3D12Device*, const D3D12_PIPELINE_STATE_STREAM_DESC*, const IID*, void**);
-    const HRESULT hr = reinterpret_cast<Fn>(self->real_vtable[47])(self->real, desc, riid, out);
+    const HRESULT hr = reinterpret_cast<Fn>(self->real_vtable[47])(self->real, forwarded, riid, out);
     static std::atomic<std::uint64_t> pso_total{0}, pso_ok{0}, pso_fail{0};
     const std::uint64_t n = pso_total.fetch_add(1, std::memory_order_relaxed) + 1;
     if (SUCCEEDED(hr)) pso_ok.fetch_add(1, std::memory_order_relaxed);
@@ -3860,6 +4256,7 @@ HRESULT proxy_create_placed_resource_x(DeviceProxy* self, void* va, const D3D12_
     D3D12_RESOURCE_DESC pc_desc = *xbox_desc;
     const auto xbox_flags = static_cast<std::uint32_t>(pc_desc.Flags);
     pc_desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(xbox_flags & kPcResourceFlags);
+    pc_desc.Format = clean_xbox_resource_format(pc_desc.Format, static_cast<std::uint32_t>(pc_desc.Flags));
     // Keep the linear layout word for the upload path. Use PC layouts for buffers and other textures.
     if (pc_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         pc_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
@@ -4031,12 +4428,19 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
                          reinterpret_cast<const void*>(a6));
         }
         return hr_to_u64(hr6);
+    } else if constexpr (Slot == 27) {
+        return hr_to_u64(proxy_create_committed_resource(self, a1, a2, a3, a4, a5, a6, a7));
     } else if constexpr (Slot == kCreateCommittedResource3X) {
         return hr_to_u64(proxy_create_committed_resource3_x(self, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10));
     } else if constexpr (Slot == 70) {
         std::uint64_t routed = 0;
         if (route_xbox_device_slot(self, Slot, a1, a2, a3, a4, a5, routed)) return routed;  // an override moved a route here
         proxy_create_srv_from_raw_x(self, a1, a2, a3);
+        return 0;
+    } else if constexpr (Slot == 71) {
+        std::uint64_t routed = 0;
+        if (route_xbox_device_slot(self, Slot, a1, a2, a3, a4, a5, routed)) return routed;  // an override moved a route here
+        proxy_create_uav_from_raw_x(self, a1, a2, a3);
         return 0;
     } else if constexpr (Slot == 76) {
         return hr_to_u64(proxy_create_resource(
@@ -4414,7 +4818,7 @@ std::shared_ptr<gabriela::FrameTokenSource> device_frame_tokens(const void* devi
 bool device_slot_overridden(unsigned slot) {
     if (slot <= 2 || slot == 8 || slot == 9 || slot == 12 || slot == 14 || (slot >= 17 && slot <= 24) || slot == 25 || slot == 26 || slot == 31 || slot == 32 ||
         slot == 34 || slot == 35 || slot == 36 || slot == 45 || slot == 46 || slot == 50 || slot == 56 || slot == 62 ||
-        slot == 67 || slot == 70 || slot == 75 || slot == 76 || slot == kCreateCommittedResource3X || slot == 133 || slot == 41 || slot == 61 || slot == 74 || slot == 86 || slot == 101 || slot == 108)
+        slot == 67 || slot == 70 || slot == 71 || slot == 75 || slot == 76 || slot == kCreateCommittedResource3X || slot == 133 || slot == 41 || slot == 61 || slot == 74 || slot == 86 || slot == 101 || slot == 108)
         return true;
     const XboxDeviceSlotRoutes& routes = xbox_device_slot_routes();
     return slot == routes.frame_interval || slot == routes.schedule_event || slot == routes.wait_event ||

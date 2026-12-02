@@ -162,6 +162,8 @@ int main(int argc, char** argv) {
     check(!rt::d3d12_xs::device_slot_overridden(10), "device slot 10 is forwarded (PC CreateGraphicsPipelineState)");
     check(rt::d3d12_xs::device_slot_overridden(14), "device slot 14 is the descriptor-heap override");
     check(rt::d3d12_xs::device_slot_overridden(62), "device slot 62 is the compute-PSO override");
+    check(rt::d3d12_xs::device_slot_overridden(70), "device slot 70 is the raw-words SRV override");
+    check(rt::d3d12_xs::device_slot_overridden(71), "device slot 71 is the raw-words UAV override");
     check(rt::d3d12_xs::device_slot_overridden(76), "device slot 76 is the resource override");
     check(rt::d3d12_xs::device_slot_overridden(86), "device slot 86 is the CreatePipelineState override");
     check(rt::d3d12_xs::device_slot_overridden(101), "device slot 101 is the CreateStateObject override");

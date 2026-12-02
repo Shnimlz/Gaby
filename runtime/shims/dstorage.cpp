@@ -13,7 +13,7 @@
 //   - A DestinationIsPhysicalPages request resolves its 64 KiB DestinationPageArray entries through xmem.cpp
 //     (xmem.h) starting at DestinationPageOffset, writing direct, memory-sourced, and zlib-inflated payloads.
 //   - BC1 and BC5 decode after the optional inflate and before the destination write.
-// Nothing here goes online or touches the GPU.
+// The optional live probe delegates a bounded sample to a local GPU worker. No path uses the network.
 #include <windows.h>
 #include <d3d12.h>
 
@@ -70,6 +70,56 @@ void log_once(const std::string& key, const std::string& line) {
     std::lock_guard lock(log_mutex());
     if (!seen->insert(key).second) return;
     std::fprintf(stderr, "[rt] dstorage: %s\n", line.c_str());
+}
+
+// Bounded live GPU probe. The offline host worker publishes a whole, verified result before
+// the queue retires a request. The normal inflater handles every miss and all error semantics.
+bool try_gpu_zlib_probe(std::span<const uint8_t> source, size_t requested, std::vector<uint8_t>& output) {
+    static const char* directory = std::getenv("GABRIELA_GPU_ZLIB_PROBE");
+    constexpr size_t max_bytes = 256 * 1024;
+    if (!directory || !*directory || !requested || requested > max_bytes ||
+        source.size() < 6 || source.size() > max_bytes) return false;
+
+    static std::atomic<unsigned> attempts{0};
+    const unsigned id = attempts.fetch_add(1, std::memory_order_relaxed);
+    if (id >= 32) return false;
+
+    try {
+        const auto base = std::filesystem::path(directory) / std::to_string(id);
+        auto temporary = base; temporary += ".tmp";
+        auto request = base; request += ".req";
+        auto result = base; result += ".out";
+        const uint32_t expected = static_cast<uint32_t>(requested);
+        {
+            std::ofstream f(temporary, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(&expected), sizeof(expected));
+            f.write(reinterpret_cast<const char*>(source.data()), static_cast<std::streamsize>(source.size()));
+            f.close();
+            if (!f) return false;
+        }
+        std::filesystem::rename(temporary, request);
+        const auto start = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - start < std::chrono::seconds(2)) {
+            if (std::ifstream f(result, std::ios::binary); f) {
+                output.resize(requested);
+                if (f.read(reinterpret_cast<char*>(output.data()), static_cast<std::streamsize>(requested)) &&
+                    f.peek() == std::char_traits<char>::eof()) {
+                    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start).count();
+                    std::fprintf(stderr, "[rt] dstorage: GPU zlib probe completed bytes=%zu elapsed_ms=%lld\n",
+                                 requested, static_cast<long long>(ms));
+                    return true;
+                }
+                break;
+            }
+            Sleep(1);
+        }
+    } catch (const std::filesystem::filesystem_error&) {
+    } catch (const std::bad_alloc&) {
+    }
+    output.clear();
+    log_once("gpu_zlib_probe_miss", "GPU zlib probe did not return a full result; using the CPU inflater");
+    return false;
 }
 
 bool trace_requests() {
@@ -1305,11 +1355,14 @@ private:
                 return hr;
             }
         }
-        log_once("zlib", "zlib requests are inflated on the CPU (RFC 1950, gabriela::zlib_inflate)");
         set_decompression_pending(+1);
         gabriela::ZlibError why = gabriela::ZlibError::none;
         const auto start = profile_start();
-        const bool inflated = gabriela::zlib_inflate(source, result, r.DestinationSize, &why);
+        bool inflated = try_gpu_zlib_probe(source, r.DestinationSize, result);
+        if (!inflated) {
+            log_once("zlib", "zlib requests are inflated on the CPU (RFC 1950, gabriela::zlib_inflate)");
+            inflated = gabriela::zlib_inflate(source, result, r.DestinationSize, &why);
+        }
         if (profile_enabled()) profile_inflate_ += ProfileClock::now() - start;
         set_decompression_pending(-1);
         HRESULT hr = S_OK;

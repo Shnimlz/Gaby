@@ -50,6 +50,7 @@ rest are **Sibling layer** measurements.
 | 56, 57, 66, 67 | serialize / deserialize pipeline state | Sibling layer; the package's upscaler calls 67 as `DeserializeComputePipelineStateX` (console desc, `IID_ID3D12PipelineState`) — Package |
 | 61 | `CreateSamplerX` | Sibling layer |
 | 62 | `CreateComputePipelineState` with two extra args: `(desc, NULL, NULL, riid, ppv)`; the PC interface presents `CreateStateObject` at this slot | **Confirmed here**: Package ([d3d12_vulkan.md](d3d12_vulkan.md) §7) + sibling layer |
+| 70, 71 | Raw-word `CreateShaderResourceView` / `CreateUnorderedAccessView` taking `(D3D12_RESOURCE_DESC*, view_desc + BufferVA, dest_cpu_handle)` | **Confirmed here**: retail executable (`device +0x230` / `+0x238`) |
 | 73 | `CreateCommandListX` | Sibling layer |
 | 74, 75 | register / unregister page pool | Sibling layer |
 | 76 | `CreateCommittedResource`, same signature family as PC slot 27 | **Confirmed here**: Package ([d3d12_vulkan.md](d3d12_vulkan.md) §7) + sibling layer |

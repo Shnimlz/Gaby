@@ -39,6 +39,7 @@
 #include "vulkan_predicate.h"
 #include "vulkan_predicated_copy.h"
 #include "vulkan_indirect_dispatch_count.h"
+#include "vulkan_indirect_mesh.h"
 
 #include <algorithm>
 #include <array>
@@ -757,6 +758,7 @@ struct ComputePipeline {
     std::uint64_t code_base = 0;
     VkDescriptorSet bindless_set = VK_NULL_HANDLE;  // set 0 of the layout, bound at every dispatch; null: none
     std::function<VkPipeline()> build;              // lazy compute PSO build on first dispatch
+    std::string diag_name;
 };
 
 // A graphics pipeline as replay needs it: the formats its attachments must have and which vertex-input slots it
@@ -776,6 +778,7 @@ struct GraphicsPipeline {
     bool mesh = false;                    // a mesh shader instead of a vertex shader: drawn by DispatchMesh only
     bool mesh_compute = false;            // mesh shader runs as GLCompute + vertex shader (.mesh_vs)
     VkPipeline mesh_compute_pipeline = VK_NULL_HANDLE;
+    std::function<VkPipeline()> mesh_compute_build;  // builds mesh_compute_pipeline on first use when lazy
     std::uint64_t mesh_compute_slot_bytes = 0;
     std::uint32_t mesh_compute_max_primitives = 0;
     // The same pipeline with some attachment formats VK_FORMAT_UNDEFINED, for a draw that leaves those slots
@@ -784,6 +787,8 @@ struct GraphicsPipeline {
     static constexpr std::uint32_t unbound_depth = 1u << 8;
     std::function<VkPipeline(std::uint32_t unbound)> variant;
     std::uint32_t samples = 1;  // rasterizationSamples; every bound attachment must have this count
+    std::string diag_vs;
+    std::string diag_ps;
 };
 
 // The 144-byte push-constant block every translated shader declares: s0..s31, heap base, code base.
@@ -923,6 +928,12 @@ struct ReplayFunctions {
     std::function<bool(VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, std::uint32_t, std::uint32_t,
                        CountedDispatch&)> prepare_counted_dispatch;
     std::function<void(VkCommandBuffer, const CountedDispatch&)> emit_counted_dispatch;
+    std::function<bool(VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, VkDeviceSize,
+                       std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+                       IndirectMeshDispatch&)> prepare_indirect_mesh;
+    std::function<void(VkCommandBuffer, const IndirectMeshDispatch&)> emit_indirect_mesh_args;
+    std::function<void(VkCommandBuffer, const IndirectMeshDispatch&, std::uint32_t)> emit_indirect_mesh_clear;
+    VkDeviceSize max_indirect_mesh_storage = 1u << 27;
     // Optional VK_KHR_acceleration_structure: BuildRaytracingAccelerationStructure.
     PFN_vkCmdBuildAccelerationStructuresKHR build_acceleration_structures = nullptr;
     // A KHR TLAS built from D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS needs a pointer array whose entries are Vulkan
@@ -968,6 +979,12 @@ struct ReplayFunctions {
     std::function<bool(VkDeviceSize bytes, VkBuffer&, VkDeviceSize&, VkDeviceAddress&)> mesh_scratch;
     // Returns the query heap with that ID, or nullptr; it stays valid while the lists that use it run.
     std::function<QueryPool*(QueryHeapId)> query_pool;
+    // Optional GPU hang markers (VK_AMD_buffer_marker) and submission chunk splitting (GABRIELA_SUBMIT_CHUNK).
+    std::function<std::uint32_t(VkCommandBuffer, const char* op, const char* shader, std::uint64_t pipeline,
+                                std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32_t d)>
+        hang_mark_begin;
+    std::function<void(VkCommandBuffer, std::uint32_t seq)> hang_mark_end;
+    std::function<bool(VkCommandBuffer&)> maybe_split_submit;
     bool separate_depth_stencil_layouts = false;  // must match the LayoutTracker, if one is used
 };
 
@@ -1010,6 +1027,7 @@ struct Prepared {
     PredicateCapture predicate;
     std::vector<PredicatedCopyDispatch> predicated_copy;
     CountedDispatch counted_dispatch;
+    IndirectMeshDispatch indirect_mesh;
     ResourceBinding binding;
     VkImageSubresourceRange range{};  // the barrier range, or the cleared view (cleared aspects only)
     VkImageView view = VK_NULL_HANDLE;
@@ -1593,6 +1611,7 @@ inline VkDeviceSize indirect_record_size(IndirectKind kind) {
     case IndirectKind::draw: return sizeof(VkDrawIndirectCommand);
     case IndirectKind::draw_indexed: return sizeof(VkDrawIndexedIndirectCommand);
     case IndirectKind::dispatch: return sizeof(VkDispatchIndirectCommand);
+    case IndirectKind::dispatch_mesh_compute: return sizeof(VkDispatchIndirectCommand);
     }
     return 0;
 }
@@ -2142,25 +2161,30 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
         return ReplayResult::unresolved_resource;
     }
     if (pipeline->mesh != draw.mesh) return ReplayResult::invalid_draw;
+    if (draw.split_mesh_user_data && !pipeline->mesh_compute) return ReplayResult::unsupported;
     if (draw.mesh) {
         if (pipeline->mesh_compute) {
             if (!vk.mesh_scratch || !vk.fill_buffer || !vk.dispatch) return ReplayResult::unsupported;
-            p.mesh_compute_pipeline = pipeline->mesh_compute_pipeline;
+            p.mesh_compute_pipeline = pipeline->mesh_compute_pipeline
+                ? pipeline->mesh_compute_pipeline
+                : (pipeline->mesh_compute_build ? pipeline->mesh_compute_build() : VK_NULL_HANDLE);
             if (!p.mesh_compute_pipeline) return ReplayResult::unsupported;
-            const std::uint64_t groups =
-                std::uint64_t(draw.count) * std::uint64_t(draw.instances) * std::uint64_t(draw.first);
-            const std::uint64_t slot_bytes = pipeline->mesh_compute_slot_bytes;
-            const std::uint32_t max_prims = pipeline->mesh_compute_max_primitives;
-            if (!groups || !slot_bytes || !max_prims || groups > UINT64_MAX / slot_bytes ||
-                max_prims > UINT32_MAX / 3u || groups > UINT32_MAX / (3u * max_prims))
-                return ReplayResult::unsupported;
-            p.mesh_draw_vertices = std::uint32_t(groups * 3u * max_prims);
-            p.mesh_output_bytes = groups * slot_bytes;
-            if (!vk.mesh_scratch(p.mesh_output_bytes, p.mesh_output_buffer, p.mesh_output_offset,
-                                 p.mesh_output_address) ||
-                !p.mesh_output_buffer || !p.mesh_output_address)
-                return ReplayResult::unsupported;
-        } else if (!vk.draw_mesh_tasks) {
+            if (!draw.indirect) {
+                const std::uint64_t groups =
+                    std::uint64_t(draw.count) * std::uint64_t(draw.instances) * std::uint64_t(draw.first);
+                const std::uint64_t slot_bytes = pipeline->mesh_compute_slot_bytes;
+                const std::uint32_t max_prims = pipeline->mesh_compute_max_primitives;
+                if (!groups || !slot_bytes || !max_prims || groups > UINT64_MAX / slot_bytes ||
+                    max_prims > UINT32_MAX / 3u || groups > UINT32_MAX / (3u * max_prims))
+                    return ReplayResult::unsupported;
+                p.mesh_draw_vertices = std::uint32_t(groups * 3u * max_prims);
+                p.mesh_output_bytes = groups * slot_bytes;
+                if (!vk.mesh_scratch(p.mesh_output_bytes, p.mesh_output_buffer, p.mesh_output_offset,
+                                     p.mesh_output_address) ||
+                    !p.mesh_output_buffer || !p.mesh_output_address)
+                    return ReplayResult::unsupported;
+            }
+        } else if (draw.indirect || !vk.draw_mesh_tasks) {
             return ReplayResult::unsupported;
         }
     }
@@ -2425,6 +2449,11 @@ public:
     // Set when any command writes to a host_readable (READBACK) buffer so VulkanQueue only flushes to HOST_BIT when needed.
     bool wrote_readback = false;
     VkPipelineStageFlags2 readback_src_stages = 0;
+    // Shared across all ExecuteIndirect(DISPATCH_MESH) --mesh-compute draws in this list to bound scratch memory.
+    VkBuffer indirect_mesh_scratch_buffer = VK_NULL_HANDLE;
+    VkDeviceSize indirect_mesh_scratch_offset = 0;
+    VkDeviceSize indirect_mesh_scratch_bytes = 0;
+    VkDeviceAddress indirect_mesh_scratch_address = 0;
 };
 
 inline ReplayResult plan_occlusion_segments(PreparedList& out) {
@@ -2706,6 +2735,10 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
     bool overlaps = false, statistics_overlaps = false, statistics_active = false;
     out.wrote_readback = false;
     out.readback_src_stages = 0;
+    out.indirect_mesh_scratch_buffer = VK_NULL_HANDLE;
+    out.indirect_mesh_scratch_offset = 0;
+    out.indirect_mesh_scratch_bytes = 0;
+    out.indirect_mesh_scratch_address = 0;
 
     for (std::size_t i = 0; i < commands.size(); ++i) {
         const auto& command = commands[i];
@@ -3268,9 +3301,11 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                     if (!detail::indirect_range(*count, ind->count_offset, sizeof(std::uint32_t)))
                         return ReplayResult::invalid_indirect_arguments;
                     p.source = *count;
-                    if (draw->indexed ? !vk.draw_indexed_indirect_count : !vk.draw_indirect_count)
+                    if (ind->kind != IndirectKind::dispatch_mesh_compute &&
+                        (draw->indexed ? !vk.draw_indexed_indirect_count : !vk.draw_indirect_count))
                         return ReplayResult::unsupported;
-                } else if (draw->indexed ? !vk.draw_indexed_indirect : !vk.draw_indirect) {
+                } else if (ind->kind != IndirectKind::dispatch_mesh_compute &&
+                           (draw->indexed ? !vk.draw_indexed_indirect : !vk.draw_indirect)) {
                     return ReplayResult::unsupported;
                 }
             }
@@ -3280,6 +3315,62 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
             p.draw = std::uint32_t(out.draw_count++);
             if (const auto r = detail::prepare_draw(*draw, resolve, vk, prepared_draw); r != ReplayResult::success)
                 return r;
+            if (const auto& ind = draw->indirect; ind && ind->kind == IndirectKind::dispatch_mesh_compute) {
+                const GraphicsPipeline* gp = prepared_draw.graphics;
+                if (!gp || !gp->mesh_compute || !prepared_draw.mesh_compute_pipeline || !gp->mesh_compute_max_primitives ||
+                    !vk.draw_indirect || !vk.dispatch_indirect || !vk.mesh_scratch || !vk.prepare_indirect_mesh ||
+                    !vk.emit_indirect_mesh_args || !vk.emit_indirect_mesh_clear)
+                    return ReplayResult::unsupported;
+                const std::uint64_t slot_bytes = gp->mesh_compute_slot_bytes;
+                const std::uint32_t max_prims = gp->mesh_compute_max_primitives;
+                const VkDeviceSize max_storage = std::max<VkDeviceSize>(4u << 20, vk.max_indirect_mesh_storage);
+                if (!out.indirect_mesh_scratch_buffer || slot_bytes > out.indirect_mesh_scratch_bytes) {
+                    out.indirect_mesh_scratch_buffer = VK_NULL_HANDLE;
+                    const VkDeviceSize candidates[3] = {
+                        std::min<VkDeviceSize>(64u << 20, max_storage),
+                        std::min<VkDeviceSize>(16u << 20, max_storage),
+                        std::min<VkDeviceSize>(4u << 20, max_storage),
+                    };
+                    for (const VkDeviceSize cap : candidates) {
+                        const VkDeviceSize want =
+                            std::min(max_storage, std::max<VkDeviceSize>(cap, (slot_bytes + 255u) / 256u * 256u));
+                        if (want < slot_bytes) continue;
+                        if (vk.mesh_scratch(want, out.indirect_mesh_scratch_buffer, out.indirect_mesh_scratch_offset,
+                                            out.indirect_mesh_scratch_address) &&
+                            out.indirect_mesh_scratch_buffer && out.indirect_mesh_scratch_address) {
+                            out.indirect_mesh_scratch_bytes = want;
+                            break;
+                        }
+                        out.indirect_mesh_scratch_buffer = VK_NULL_HANDLE;
+                    }
+                    if (!out.indirect_mesh_scratch_buffer) return ReplayResult::unsupported;
+                }
+                std::uint64_t max_groups =
+                    slot_bytes ? std::min<std::uint64_t>(out.indirect_mesh_scratch_bytes / slot_bytes, 1u << 22)
+                               : (1u << 22);
+                max_groups = std::min<std::uint64_t>(max_groups, UINT32_MAX / (3u * max_prims));
+                if (!max_groups || slot_bytes > UINT32_MAX) return ReplayResult::unsupported;
+                if (max_groups < (1u << 22)) {
+                    static std::atomic<bool> noted{false};
+                    if (!noted.exchange(true, std::memory_order_relaxed))
+                        std::fprintf(stderr, "[rt] d3d12: indirect mesh scratch supports %llu groups for this PSO; "
+                                             "larger grids are dropped\n",
+                                     static_cast<unsigned long long>(max_groups));
+                }
+                if (!vk.prepare_indirect_mesh(
+                        p.binding.buffer, p.binding.buffer_offset + ind->argument_offset,
+                        ind->count_buffer ? p.source.buffer : VK_NULL_HANDLE,
+                        ind->count_buffer ? p.source.buffer_offset + ind->count_offset : 0,
+                        out.indirect_mesh_scratch_buffer, out.indirect_mesh_scratch_offset,
+                        out.indirect_mesh_scratch_bytes, ind->stride, ind->max_count,
+                        static_cast<std::uint32_t>(slot_bytes), max_prims, static_cast<std::uint32_t>(max_groups),
+                        p.indirect_mesh))
+                    return ReplayResult::unsupported;
+                prepared_draw.mesh_output_buffer = out.indirect_mesh_scratch_buffer;
+                prepared_draw.mesh_output_offset = out.indirect_mesh_scratch_offset;
+                prepared_draw.mesh_output_bytes = out.indirect_mesh_scratch_bytes;
+                prepared_draw.mesh_output_address = out.indirect_mesh_scratch_address;
+            }
         }
     }
     if (ordinary_active || binary_active) return ReplayResult::invalid_query;
@@ -3441,36 +3532,66 @@ inline VkQueryPool statistics_segment_pool(const PreparedList& list, std::uint32
 }
 
 inline void end_statistics_segment(const PreparedList& list, std::uint32_t segment, VkCommandBuffer cb,
-                                   const ReplayFunctions& vk) {
+                                   const ReplayFunctions& vk, int* open_queries = nullptr) {
     if (segment == PreparedQuery::no_segment) return;
     vk.end_query(cb, statistics_segment_pool(list, segment), list.statistics_base + segment);
+    if (open_queries && *open_queries > 0) --*open_queries;
 }
 
 inline void begin_statistics_segment(const PreparedList& list, std::uint32_t segment, VkCommandBuffer cb,
-                                     const ReplayFunctions& vk) {
+                                     const ReplayFunctions& vk, int* open_queries = nullptr) {
     if (segment == PreparedQuery::no_segment) return;
     const auto pool = statistics_segment_pool(list, segment);
     vk.reset_query_pool(cb, pool, list.statistics_base + segment, 1);
     vk.begin_query(cb, pool, list.statistics_base + segment, 0);
+    if (open_queries) ++*open_queries;
 }
+
+template <typename H>
+inline std::uint64_t diag_handle_u64(H handle) noexcept {
+    if constexpr (std::is_pointer_v<H>) return std::uint64_t(reinterpret_cast<std::uintptr_t>(handle));
+    else return std::uint64_t(handle);
+}
+
+struct HangScope {
+    const ReplayFunctions& vk;
+    VkCommandBuffer& cb;
+    std::uint32_t seq = 0;
+    HangScope(const ReplayFunctions& v, VkCommandBuffer& c, const char* op, const char* shader,
+              std::uint64_t pipeline, std::uint32_t a = 0, std::uint32_t b = 0,
+              std::uint32_t c0 = 0, std::uint32_t d = 0)
+        : vk(v), cb(c), seq(v.hang_mark_begin ? v.hang_mark_begin(c, op, shader, pipeline, a, b, c0, d) : 0) {}
+    ~HangScope() {
+        if (seq && vk.hang_mark_end) vk.hang_mark_end(cb, seq);
+    }
+};
 
 }  // namespace detail
 
 inline void emit_query(const PreparedList& list, const detail::PreparedQuery& query, VkCommandBuffer cb,
-                       const ReplayFunctions& vk, const VkConditionalRenderingBeginInfoEXT& predicate) {
+                       const ReplayFunctions& vk, const VkConditionalRenderingBeginInfoEXT& predicate,
+                       int* open_queries = nullptr) {
     constexpr auto none = detail::PreparedQuery::no_segment;
     if (query.end_segment != none || query.begin_segment != none) {
-        if (query.end_segment != none) vk.end_query(cb, list.segment_pool, list.segment_base + query.end_segment);
+        if (query.end_segment != none) {
+            vk.end_query(cb, list.segment_pool, list.segment_base + query.end_segment);
+            if (open_queries && *open_queries > 0) --*open_queries;
+        }
         if (query.begin_segment != none) {
             const auto index = list.segment_base + query.begin_segment;
             vk.reset_query_pool(cb, list.segment_pool, index, 1);
             vk.begin_query(cb, list.segment_pool, index, list.precise_segments ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+            if (open_queries) ++*open_queries;
         }
         return;
     }
     // A split pipeline-statistics query (plan_statistics_segments): its counters run in the physical segments.
-    const auto end_statistics = [&] { detail::end_statistics_segment(list, query.statistics_end, cb, vk); };
-    const auto begin_statistics = [&] { detail::begin_statistics_segment(list, query.statistics_begin, cb, vk); };
+    const auto end_statistics = [&] {
+        detail::end_statistics_segment(list, query.statistics_end, cb, vk, open_queries);
+    };
+    const auto begin_statistics = [&] {
+        detail::begin_statistics_segment(list, query.statistics_begin, cb, vk, open_queries);
+    };
     const auto& command = list.list->commands()[query.command];
     const QueryPool& heap = *query.heap;
     if (!std::holds_alternative<ResolveQueries>(command) &&
@@ -3486,12 +3607,14 @@ inline void emit_query(const PreparedList& list, const detail::PreparedQuery& qu
         vk.reset_query_pool(cb, heap.pool, begin->index, 1);
         const bool precise = begin->type == d3d12_query::occlusion && heap.precise;
         vk.begin_query(cb, heap.pool, begin->index, precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+        if (open_queries) ++*open_queries;
     } else if (const auto* end = std::get_if<EndQuery>(&command)) {
         if (end->type == d3d12_query::timestamp) {
             vk.reset_query_pool(cb, heap.pool, end->index, 1);
             vk.write_timestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, heap.pool, end->index);
         } else {
             vk.end_query(cb, heap.pool, end->index);
+            if (open_queries && *open_queries > 0) --*open_queries;
         }
     } else {
         const auto& resolve = std::get<ResolveQueries>(command);
@@ -3549,6 +3672,7 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
     const bool predicates = vk.begin_conditional_rendering != nullptr;
     VkConditionalRenderingBeginInfoEXT predicate{VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT};
     std::size_t next_query = 0;
+    int open_queries = 0;
     // A dispatch honours conditional rendering and a copy does not (the layer runs copies unpredicated), so the
     // conversion around a copy must run whatever the predicate says: end it for the dispatch and begin it again.
     const auto run_depth24 = [&](const Depth24Job& job) {
@@ -3561,15 +3685,24 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
         const auto& command = commands[i];
         const auto& p = prepared.commands[i];
         if (next_query < prepared.queries.size() && prepared.queries[next_query].command == i) {
-            emit_query(prepared, prepared.queries[next_query++], command_buffer, vk, predicate);
+            emit_query(prepared, prepared.queries[next_query++], command_buffer, vk, predicate, &open_queries);
             continue;
+        }
+        // Split large command batches cleanly between top-level GPU work items when no query, predicate, or
+        // open dynamic render pass is active; any open debug labels are balanced before ending the buffer.
+        if (vk.maybe_split_submit && !predicate.buffer && open_queries == 0 &&
+            (std::holds_alternative<Dispatch>(command) || std::holds_alternative<Draw>(command) ||
+             (std::holds_alternative<ExecuteIndirect>(command) &&
+              std::get<ExecuteIndirect>(command).kind == IndirectKind::dispatch))) {
+            close_labels(command_buffer, vk, labels);
+            if (!vk.maybe_split_submit(command_buffer)) return;
         }
         // Helpers run outside the per-command rendering scopes; both segment endpoints stay outside too.
         const auto end_statistics = [&] {
-            detail::end_statistics_segment(prepared, p.statistics_end, command_buffer, vk);
+            detail::end_statistics_segment(prepared, p.statistics_end, command_buffer, vk, &open_queries);
         };
         const auto begin_statistics = [&] {
-            detail::begin_statistics_segment(prepared, p.statistics_begin, command_buffer, vk);
+            detail::begin_statistics_segment(prepared, p.statistics_begin, command_buffer, vk, &open_queries);
         };
         // A draw of the other kind inside a statistics query starts a segment in its pool (D3D-291), before the
         // draw's own rendering scope begins.
@@ -4150,6 +4283,11 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                         vk.emit_counted_dispatch(command_buffer, p.counted_dispatch);
                         begin_statistics();
                     }
+                    const detail::HangScope hang_scope(vk, command_buffer, "dispatch_indirect",
+                                                       p.pipeline.diag_name.c_str(),
+                                                       detail::diag_handle_u64(p.pipeline.pipeline),
+                                                       ind->max_count, ind->stride,
+                                                       ind->count_buffer ? 1u : 0u);
                     if (ind->pipeline) {
                         ShaderUserData data{};
                         std::copy(ind->user_data.begin(), ind->user_data.end(), data.s);
@@ -4236,6 +4374,9 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             const VkAccelerationStructureBuildRangeInfoKHR* range_ptr = ranges.data();
             vk.build_acceleration_structures(command_buffer, 1, &info, &range_ptr);
         } else if (const auto* dispatch = std::get_if<Dispatch>(&command)) {
+            const detail::HangScope hang_scope(vk, command_buffer, "dispatch", p.pipeline.diag_name.c_str(),
+                                               detail::diag_handle_u64(p.pipeline.pipeline),
+                                               dispatch->x, dispatch->y, dispatch->z);
             ShaderUserData data{};
             std::copy(dispatch->user_data.begin(), dispatch->user_data.end(), data.s);
             data.heap_base = vk.heap_base;
@@ -4251,12 +4392,45 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
         } else if (const auto* draw = std::get_if<Draw>(&command)) {
             const detail::PreparedDraw& d = prepared.draws[p.draw];
             const GraphicsPipeline& graphics = *d.graphics;
-            if (draw->mesh && graphics.mesh_compute) {
+            char shader_name[96]{};
+            if (!graphics.diag_vs.empty() && !graphics.diag_ps.empty())
+                std::snprintf(shader_name, sizeof(shader_name), "%s + %s",
+                              graphics.diag_vs.c_str(), graphics.diag_ps.c_str());
+            else if (!graphics.diag_vs.empty())
+                std::snprintf(shader_name, sizeof(shader_name), "%s", graphics.diag_vs.c_str());
+            else if (!graphics.diag_ps.empty())
+                std::snprintf(shader_name, sizeof(shader_name), "%s", graphics.diag_ps.c_str());
+            const char* draw_op = "draw";
+            std::uint32_t a = draw->count, b = draw->instances, c = draw->first, dv = 0;
+            if (draw->mesh && graphics.mesh_compute && draw->indirect) {
+                draw_op = "indirect_mesh_compute";
+                a = draw->indirect->max_count;
+                b = draw->indirect->stride;
+                c = draw->indirect->count_buffer ? 1u : 0u;
+            } else if (draw->mesh && graphics.mesh_compute) {
+                draw_op = "draw_mesh_compute";
+                dv = d.mesh_draw_vertices;
+            } else if (draw->mesh) {
+                draw_op = "draw_mesh";
+            } else if (draw->indirect) {
+                draw_op = draw->indexed ? "draw_indexed_indirect" : "draw_indirect";
+                a = draw->indirect->max_count;
+                b = draw->indirect->stride;
+                c = draw->indirect->count_buffer ? 1u : 0u;
+            } else if (draw->indexed) {
+                draw_op = "draw_indexed";
+            }
+            const detail::HangScope hang_scope(vk, command_buffer, draw_op, shader_name,
+                                               detail::diag_handle_u64(d.pipeline), a, b, c, dv);
+            const bool indirect_mesh_compute =
+                draw->mesh && graphics.mesh_compute && draw->indirect && p.indirect_mesh.prepared;
+            if (draw->mesh && graphics.mesh_compute && !draw->indirect) {
                 // --mesh-compute: zero the slot buffer, dispatch the compute stage (the translated GLCompute
                 // module), barrier compute -> vertex, then let the normal rendering scope draw the mesh_vs
                 // vertex shader over the vertices the compute stage wrote.
                 MeshComputeUserData data{};
-                std::copy(draw->user_data.begin(), draw->user_data.end(), data.s);
+                const auto& mesh_ud = draw->split_mesh_user_data ? draw->mesh_user_data : draw->user_data;
+                std::copy(mesh_ud.begin(), mesh_ud.end(), data.s);
                 data.heap_base = vk.heap_base;
                 data.code_base = graphics.code_base;
                 data.mesh_output_address = d.mesh_output_address;
@@ -4279,6 +4453,19 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                                        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                        VK_ACCESS_SHADER_READ_BIT,
                                        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);
+            }
+            if (indirect_mesh_compute) {
+                detail::memory_barrier(
+                    vk, command_buffer,
+                    VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                        VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                    VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                vk.emit_indirect_mesh_args(command_buffer, p.indirect_mesh);
+                detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_WRITE_BIT,
+                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                       VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
+                                       VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
             }
             constexpr VkAccessFlags color_access =
                 VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -4316,65 +4503,114 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             rendering.pColorAttachments = colors.data();
             if (d.depth.id && (graphics.depth_aspects & VK_IMAGE_ASPECT_DEPTH_BIT)) rendering.pDepthAttachment = &depth;
             if (d.depth.id && (graphics.depth_aspects & VK_IMAGE_ASPECT_STENCIL_BIT)) rendering.pStencilAttachment = &depth;
-            vk.begin_rendering(command_buffer, &rendering);
 
-            // Meshes draw through the mesh_vs vertex shader (or, natively, through vkCmdDrawMeshTasksEXT); both
-            // arms push the same 152-byte block (native mesh: the 144-byte block with no output address).
-            if (graphics.mesh_compute) {
+            const auto begin_and_bind_graphics = [&] {
+                vk.begin_rendering(command_buffer, &rendering);
+
+                // Meshes draw through the mesh_vs vertex shader (or, natively, through vkCmdDrawMeshTasksEXT); both
+                // arms push the same 152-byte block (native mesh: the 144-byte block with no output address).
+                if (graphics.mesh_compute) {
+                    MeshComputeUserData data{};
+                    std::copy(draw->user_data.begin(), draw->user_data.end(), data.s);
+                    data.heap_base = vk.heap_base;
+                    data.code_base = graphics.code_base;
+                    data.mesh_output_address = d.mesh_output_address;
+                    vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipeline);
+                    if (graphics.bindless_set) {
+                        const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : graphics.bindless_set;
+                        vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics.layout, 0, 1,
+                                                &set0, 0, nullptr);
+                    }
+                    vk.push_constants(command_buffer, graphics.layout, graphics.push_stages, 0, sizeof(data), &data);
+                } else {
+                    ShaderUserData data{};
+                    std::copy(draw->user_data.begin(), draw->user_data.end(), data.s);
+                    data.heap_base = vk.heap_base;
+                    data.code_base = graphics.code_base;
+                    vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipeline);
+                    if (graphics.bindless_set) {
+                        const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : graphics.bindless_set;
+                        vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics.layout, 0, 1,
+                                                &set0, 0, nullptr);
+                    }
+                    vk.push_constants(command_buffer, graphics.layout, graphics.push_stages, 0, sizeof(data), &data);
+                }
+                // Translated vertex shaders write D3D clip coordinates (y up); a negative-height viewport keeps the
+                // image upright, and winding as D3D12 sees it.
+                const Viewport& v = draw->viewport;
+                const VkViewport viewport{v.x, v.y + v.height, v.width, -v.height, v.min_depth, v.max_depth};
+                vk.set_viewport(command_buffer, 0, 1, &viewport);
+                const Rect& s = draw->scissor;
+                const VkRect2D scissor{{std::max(0, s.left), std::max(0, s.top)},
+                                       {std::uint32_t(std::max(0, s.right - std::max(0, s.left))),
+                                        std::uint32_t(std::max(0, s.bottom - std::max(0, s.top)))}};
+                vk.set_scissor(command_buffer, 0, 1, &scissor);
+                // A mesh pipeline has no input assembly: its topology comes from the pipeline and the shader, and neither
+                // the topology nor primitive restart is dynamic state there (VUID-VkGraphicsPipelineCreateInfo-pDynamicStates-07065).
+                if (!draw->mesh) {
+                    const VkPrimitiveTopology topology = draw->topology == topology_quad_list && !draw->indexed
+                        ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : detail::vulkan_topology(draw->topology);
+                    vk.set_primitive_topology(command_buffer, topology);
+                    const bool restart = draw->indexed && detail::strip_topology(topology) &&
+                                         ((graphics.strip_cut == 1 && d.index_type == VK_INDEX_TYPE_UINT16) ||
+                                          (graphics.strip_cut == 2 && d.index_type == VK_INDEX_TYPE_UINT32));
+                    vk.set_primitive_restart_enable(command_buffer, restart ? VK_TRUE : VK_FALSE);
+                }
+                vk.set_stencil_reference(command_buffer, VK_STENCIL_FACE_FRONT_BIT, draw->stencil_front);
+                vk.set_stencil_reference(command_buffer, VK_STENCIL_FACE_BACK_BIT, draw->stencil_back);
+                vk.set_blend_constants(command_buffer, draw->blend_factor.data());
+                for (std::uint32_t slot = 0; slot < d.vertex_buffers.size(); ++slot) {
+                    if (!d.vertex_buffers[slot]) continue;
+                    vk.bind_vertex_buffers2(command_buffer, slot, 1, &d.vertex_buffers[slot], &d.vertex_offsets[slot],
+                                            &d.vertex_sizes[slot], &d.vertex_strides[slot]);
+                }
+            };
+
+            if (indirect_mesh_compute) {
                 MeshComputeUserData data{};
-                std::copy(draw->user_data.begin(), draw->user_data.end(), data.s);
+                const auto& mesh_ud = draw->split_mesh_user_data ? draw->mesh_user_data : draw->user_data;
+                std::copy(mesh_ud.begin(), mesh_ud.end(), data.s);
                 data.heap_base = vk.heap_base;
                 data.code_base = graphics.code_base;
                 data.mesh_output_address = d.mesh_output_address;
-                vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipeline);
-                if (graphics.bindless_set) {
-                    const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : graphics.bindless_set;
-                    vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics.layout, 0, 1,
-                                            &set0, 0, nullptr);
+                const std::uint32_t max_count = p.indirect_mesh.max_count;
+                for (std::uint32_t k = 0; k < max_count; ++k) {
+                    if (k > 0) {
+                        detail::memory_barrier(
+                            vk, command_buffer, color_access | depth_access,
+                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | depth_stages,
+                            color_access | depth_access,
+                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | depth_stages);
+                    }
+                    detail::memory_barrier(
+                        vk, command_buffer, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                    vk.emit_indirect_mesh_clear(command_buffer, p.indirect_mesh, k);
+                    detail::memory_barrier(
+                        vk, command_buffer, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                    vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, d.mesh_compute_pipeline);
+                    if (graphics.bindless_set) {
+                        const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : graphics.bindless_set;
+                        vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, graphics.layout, 0, 1,
+                                                &set0, 0, nullptr);
+                    }
+                    vk.push_constants(command_buffer, graphics.layout, graphics.push_stages, 0, sizeof(data), &data);
+                    vk.dispatch_indirect(command_buffer, p.indirect_mesh.cmds,
+                                         p.indirect_mesh.cmds_offset + VkDeviceSize(k) * 48u);
+                    detail::memory_barrier(
+                        vk, command_buffer, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);
+                    begin_and_bind_graphics();
+                    vk.draw_indirect(command_buffer, p.indirect_mesh.cmds,
+                                     p.indirect_mesh.cmds_offset + VkDeviceSize(k) * 48u + 16u, 1, 16u);
+                    vk.end_rendering(command_buffer);
                 }
-                vk.push_constants(command_buffer, graphics.layout, graphics.push_stages, 0, sizeof(data), &data);
-            } else {
-                ShaderUserData data{};
-                std::copy(draw->user_data.begin(), draw->user_data.end(), data.s);
-                data.heap_base = vk.heap_base;
-                data.code_base = graphics.code_base;
-                vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipeline);
-                if (graphics.bindless_set) {
-                    const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : graphics.bindless_set;
-                    vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics.layout, 0, 1,
-                                            &set0, 0, nullptr);
-                }
-                vk.push_constants(command_buffer, graphics.layout, graphics.push_stages, 0, sizeof(data), &data);
+                continue;
             }
-            // Translated vertex shaders write D3D clip coordinates (y up); a negative-height viewport keeps the
-            // image upright, and winding as D3D12 sees it.
-            const Viewport& v = draw->viewport;
-            const VkViewport viewport{v.x, v.y + v.height, v.width, -v.height, v.min_depth, v.max_depth};
-            vk.set_viewport(command_buffer, 0, 1, &viewport);
-            const Rect& s = draw->scissor;
-            const VkRect2D scissor{{std::max(0, s.left), std::max(0, s.top)},
-                                   {std::uint32_t(std::max(0, s.right - std::max(0, s.left))),
-                                    std::uint32_t(std::max(0, s.bottom - std::max(0, s.top)))}};
-            vk.set_scissor(command_buffer, 0, 1, &scissor);
-            // A mesh pipeline has no input assembly: its topology comes from the pipeline and the shader, and neither
-            // the topology nor primitive restart is dynamic state there (VUID-VkGraphicsPipelineCreateInfo-pDynamicStates-07065).
-            if (!draw->mesh) {
-                const VkPrimitiveTopology topology = draw->topology == topology_quad_list && !draw->indexed
-                    ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : detail::vulkan_topology(draw->topology);
-                vk.set_primitive_topology(command_buffer, topology);
-                const bool restart = draw->indexed && detail::strip_topology(topology) &&
-                                     ((graphics.strip_cut == 1 && d.index_type == VK_INDEX_TYPE_UINT16) ||
-                                      (graphics.strip_cut == 2 && d.index_type == VK_INDEX_TYPE_UINT32));
-                vk.set_primitive_restart_enable(command_buffer, restart ? VK_TRUE : VK_FALSE);
-            }
-            vk.set_stencil_reference(command_buffer, VK_STENCIL_FACE_FRONT_BIT, draw->stencil_front);
-            vk.set_stencil_reference(command_buffer, VK_STENCIL_FACE_BACK_BIT, draw->stencil_back);
-            vk.set_blend_constants(command_buffer, draw->blend_factor.data());
-            for (std::uint32_t slot = 0; slot < d.vertex_buffers.size(); ++slot) {
-                if (!d.vertex_buffers[slot]) continue;
-                vk.bind_vertex_buffers2(command_buffer, slot, 1, &d.vertex_buffers[slot], &d.vertex_offsets[slot],
-                                        &d.vertex_sizes[slot], &d.vertex_strides[slot]);
-            }
+
+            begin_and_bind_graphics();
             if (const auto& ind = draw->indirect) {
                 const VkDeviceSize args = p.binding.buffer_offset + ind->argument_offset;
                 const VkDeviceSize count = p.source.buffer_offset + ind->count_offset;

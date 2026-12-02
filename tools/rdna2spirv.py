@@ -16375,6 +16375,56 @@ VOP3_TWO_DESTS = frozenset({
     "v_add_co_ci_u32", "v_sub_co_ci_u32", "v_subrev_co_ci_u32",
     "v_div_scale_f32", "v_div_scale_f64", "v_mad_u64_u32", "v_mad_i64_i32",
 })
+WAVE64_CARRY_TWO_MASK_OPS = frozenset({"v_add_co_ci_u32", "v_sub_co_ci_u32", "v_subrev_co_ci_u32"})
+
+
+def _widen_wave64_mask_arg(a):
+    """Widen a Wave32-mode VALU lane-mask or carry operand (single SGPR, vcc_lo, or exec_lo) to Wave64 width."""
+    k = a["k"]
+    if k == "sgpr" and a.get("n", 1) == 1:
+        return {**a, "r": a["r"] & ~1, "n": 2}
+    if k == "special":
+        t = a.get("t", "")
+        if t == "vcc_lo":
+            return {**a, "t": "vcc"}
+        if t == "exec_lo":
+            return {**a, "t": "exec"}
+    return a
+
+
+def normalize_wave64_masks(insns):
+    """Promote 32-bit VALU mask/carry operands (sN, vcc_lo, exec_lo) to 64-bit (s[N:N+1], vcc, exec) in Wave64 code.
+
+    Disassemblers run without -mattr=+wavefrontsize64 print Wave64 VOPC/VOP2/VOP3/VOP3B mask/carry operands with
+    Wave32 widths even though the RDNA2 machine encoding is identical (`docs/design.md`). Widening them once g.wave64
+    is fixed lets lane_masks, metadata, and SPIR-V emission update all 64 lanes instead of leaving bits 32..63 stale.
+    """
+    out = []
+    for ins in insns:
+        op = base_op(ins["op"])
+        a = ins["args"]
+        indices = ()
+        if (op.startswith("v_cmp_") or op.startswith("v_cmpx_")) and len(a) == 3:
+            indices = (0,)
+        elif op == "v_cndmask_b32" and len(a) == 4:
+            indices = (3,)
+        elif op in WAVE64_CARRY_TWO_MASK_OPS:
+            if len(a) == 5:
+                indices = (1, 4)
+        elif op in VOP3_TWO_DESTS and len(a) >= 4:
+            indices = (1,)
+        if not indices:
+            out.append(ins)
+            continue
+        new_args = None
+        for idx in indices:
+            widened = _widen_wave64_mask_arg(a[idx])
+            if widened is not a[idx]:
+                if new_args is None:
+                    new_args = list(a)
+                new_args[idx] = widened
+        out.append(ins if new_args is None else {**ins, "args": new_args})
+    return out
 
 
 def same_encoding(raw, printed, op, operand_count):
@@ -16746,6 +16796,8 @@ def translate(path):
         g.wave64 = fspx_ws == 64
     else:
         g.wave64 = code_w64 or stage == "ms"   # NGG mesh shaders here are wave64 (thread = wave id * 64 + lane)
+    if g.wave64:
+        insns = normalize_wave64_masks(insns)
     if stage == "gs":
         ins_by_reg = {}
         for reg, mask, sv, ctype in input_signature(path, info["name"]):

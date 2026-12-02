@@ -193,6 +193,9 @@ struct VulkanDeviceInfo {
     // minImportedHostPointerAlignment): OpenExistingHeapFromAddress backs a heap with the caller's own committed
     // memory. Zero: existing heaps stay unsupported.
     VkDeviceSize host_pointer_alignment = 0;
+    // VK_AMD_buffer_marker and VK_EXT_device_fault (optional GPU hang diagnostics).
+    bool buffer_marker = false;
+    bool device_fault = false;
 };
 
 // A Vulkan-backed ID3D12Device (PC ABI, up to ID3D12Device11) on caller-owned Vulkan objects, which must outlive
@@ -400,6 +403,7 @@ struct RootArgumentLayout {
 const RootArgumentLayout* root_signature_layout(ID3D12RootSignature* signature);
 std::uintptr_t compute_pipeline_id(ID3D12PipelineState* pipeline);
 std::uintptr_t graphics_pipeline_id(ID3D12PipelineState* pipeline);
+bool graphics_pipeline_is_mesh_compute(ID3D12PipelineState* pipeline);
 // What each stage of a Vulkan device's PSO asked for (src/subgroup_size.h), in creation order; null for another PSO.
 const std::vector<gabriela::SubgroupRequest>* pipeline_subgroup_requests(ID3D12PipelineState* pipeline);
 
@@ -412,6 +416,14 @@ IUnknown* descriptor_heap_info(ID3D12DescriptorHeap* heap, D3D12_DESCRIPTOR_HEAP
 // Returns false when `list` is not one of this module's command lists.
 bool bound_descriptor_heap_bases(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS& cbv_srv_uav,
                                  D3D12_GPU_VIRTUAL_ADDRESS& sampler);
+
+// Resolves a root-view shader VA in `va` against title memory and non-arena GPU buffers when `device` is one of this
+// module's Vulkan devices; leaves `va` zeroed and returns false when the address is not reachable on the GPU.
+bool resolve_shader_root_va(IUnknown* device, std::uint64_t& va, std::uint64_t bytes);
+
+// Scans a directly-indexed CBV/SRV/UAV descriptor heap at console VA `heap_va` so any title-chosen V#s (or structured
+// UAV counter V#s) written directly into the heap are translated (or nullified when unresolvable) before submission.
+void scan_direct_descriptor_heap(IUnknown* device, D3D12_GPU_VIRTUAL_ADDRESS heap_va);
 
 // The size of a descriptor slot (GetDescriptorHandleIncrementSize), for handle ranges. CBV/SRV/UAV slots hold a T# (32
 // bytes), RTV and DSV slots a TargetView. A sampler slot holds one S#, 16 bytes: the console steps a sampler heap by

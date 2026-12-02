@@ -928,8 +928,11 @@ LPVOID WINAPI TitleVirtualAlloc(LPVOID address, SIZE_T size, DWORD allocation_ty
 
 BOOL WINAPI TitleVirtualFree(LPVOID address, SIZE_T size, DWORD free_type) {
     const BOOL freed = VirtualFree(address, size, free_type);
-    if (freed && free_type == MEM_RELEASE)
-        gabriela::title_texture_views::release(reinterpret_cast<uintptr_t>(address));
+    if (freed && free_type == MEM_RELEASE) {
+        const auto addr = reinterpret_cast<uintptr_t>(address);
+        gabriela::title_texture_views::release(addr);
+        gabriela::title_va_aliases().remove_title_memory(addr);
+    }
     return freed;
 }
 

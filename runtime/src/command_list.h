@@ -443,6 +443,8 @@ struct Draw {
     std::uint32_t first_instance = 0;
     bool mesh = false;
     std::shared_ptr<const ExecuteIndirect> indirect;
+    std::array<std::uint32_t, 32> mesh_user_data{};
+    bool split_mesh_user_data = false;
 };
 
 // D3D12_TEXTURE_DATA_PITCH_ALIGNMENT and D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT.
@@ -593,6 +595,8 @@ enum class IndirectKind : std::uint8_t {
     // D3D12_DISPATCH_MESH_ARGUMENTS. Created on a device with mesh shaders; ExecuteIndirect with it records nothing
     // yet (the replay is #3777's), so a title that only creates such a signature at startup goes on.
     dispatch_mesh = 3,
+    // D3D12_DISPATCH_MESH_ARGUMENTS when the GPU lacks VK_EXT_mesh_shader and mesh PSOs compile as --mesh-compute.
+    dispatch_mesh_compute = 4,
 };
 
 struct ExecuteIndirect {
@@ -763,12 +767,12 @@ public:
     // not recorded.
     bool draw(const Draw& draw) {
         if (!draw.pipeline) return false;
-        if (!draw.count || !draw.instances || (draw.mesh && !draw.first)) return !closed_;
+        if (!draw.indirect && (!draw.count || !draw.instances || (draw.mesh && !draw.first))) return !closed_;
         return append(draw);
     }
     bool draw(Draw&& draw) {
         if (!draw.pipeline) return false;
-        if (!draw.count || !draw.instances) return !closed_;
+        if (!draw.indirect && (!draw.count || !draw.instances || (draw.mesh && !draw.first))) return !closed_;
         return append(std::move(draw));
     }
 

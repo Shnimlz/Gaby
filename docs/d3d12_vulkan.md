@@ -1524,7 +1524,7 @@ therefore replaces such an address, wherever it sees one, by the console VA of a
 | Where the address is | When it is replaced |
 |---|---|
 | Root CBV/SRV/UAV (`Set*Root*View`) | when the argument is set |
-| CBV and buffer SRV/UAV V#s the layer writes (`Create*View`, slot 70, counter V#s included) | when the descriptor is written |
+| CBV and buffer SRV/UAV V#s the layer writes (`Create*View`, slots 70/71, counter V#s included) | when the descriptor is written |
 | Buffer V#s the title writes into a shader-visible CBV/SRV/UAV heap itself | before each `ExecuteCommandLists`, in place, for the tables the submitted lists bind and only the slots their root signatures declare |
 
 The copies:

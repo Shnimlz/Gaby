@@ -106,6 +106,7 @@ struct Mock {
     std::uint64_t array[kMockSlots][4];  // device: the first entries of the array argument, as received
     D3D12_COMMAND_QUEUE_DESC queue_desc;  // device: the description of its last CreateCommandQueue (slot 8)
     D3D12_SHADER_RESOURCE_VIEW_DESC srv;  // device: the description CreateShaderResourceView (slot 18) last received
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav; // device: the description CreateUnorderedAccessView (slot 19) last received
     IUnknown* held;                      // ID3D12Object::SetPrivateDataInterface (slot 5): one reference, until destroyed
     UINT om_rtv_count;                   // list slot 46 (OMSetRenderTargets): captured RTV/DSV handles
     BOOL om_single_range;
@@ -295,6 +296,7 @@ std::uint64_t mock_call(Mock* m, unsigned slot, const std::uint64_t* words) {
     if (m->kind == Kind::device) {
         // The description lives on the caller's stack only for the call, so it is copied while the call is active.
         if (slot == 18 && a2 >= 0x10000) std::memcpy(&m->srv, reinterpret_cast<const void*>(a2), sizeof(m->srv));
+        if (slot == 19 && a3 >= 0x10000) std::memcpy(&m->uav, reinterpret_cast<const void*>(a3), sizeof(m->uav));
         switch (slot) {
             case 8:                                                                           // CreateCommandQueue
                 if (a1) std::memcpy(&m->queue_desc, reinterpret_cast<const void*>(a1), sizeof(m->queue_desc));
@@ -1549,9 +1551,10 @@ int check_xbox_slots() {
 
 // ---- 8. Environment overrides for the Xbox device slots (one process each, read once) ----
 
-// `moved_to` puts one route on a slot that has a built-in handler too: 70 (SetFrameIntervalX) or 74 (WaitFrameEventX).
+// `moved_to` puts one route on a slot that has a built-in handler too: 70/71 (SetFrameIntervalX) or 74 (WaitFrameEventX).
 int run_env_slots(bool valid, unsigned moved_to = 0) {
-    const char* frame_interval = moved_to == 70 ? "70" : valid ? "96" : "2";
+    const char* frame_interval = (moved_to == 70 || moved_to == 71) ? (moved_to == 70 ? "70" : "71")
+                                                                     : valid ? "96" : "2";
     const char* schedule_event = valid ? "97" : "2";
     const char* wait_event = moved_to == 74 ? "74" : valid ? "98" : "2";
     const char* queue_x = valid ? "99" : "2";
@@ -1572,6 +1575,10 @@ int run_env_slots(bool valid, unsigned moved_to = 0) {
         // latency, flags) is a frame-interval call, never a shader-resource view whose handle is the latency.
         EXPECT(hr_of(raw(device, 70, 0, 16667, 1, 0)) == S_OK && mock->calls[70] == 0 && mock->calls[18] == 0);
         EXPECT(hr_of(raw(device, 78, 0, 16667, 1, 0)) == S_OK && mock->calls[78] == 1);  // the old default is a PC slot now
+    } else if (moved_to == 71) {
+        // SetFrameIntervalX moved onto 71: the override wins over the raw UAV handler and calls no PC UAV/SamplerFeedback slot.
+        EXPECT(hr_of(raw(device, 71, 0, 16667, 1, 0)) == S_OK && mock->calls[71] == 0 && mock->calls[19] == 0);
+        EXPECT(hr_of(raw(device, 78, 0, 16667, 1, 0)) == S_OK && mock->calls[78] == 1);
     } else if (moved_to == 74) {
         // WaitFrameEventX moved onto 74, which also has a built-in handler: the override wins, so the call writes its
         // wait token through the last pointer, which the stand-in never does, and reaches no PC slot.
@@ -1604,7 +1611,7 @@ int run_env_slots(bool valid, unsigned moved_to = 0) {
         EXPECT(hr_of(raw(device, 78, 0, 16667, 1, 0)) == S_OK && mock->calls[78] == 0);
         EXPECT(hr_of(raw(device, 79, 0, 0, 0, 0)) == S_OK && mock->calls[79] == 0);
         EXPECT(hr_of(raw(device, 80, 0, 0, 0, 0, word(&token))) == S_OK && token && mock->calls[80] == 0);
-        EXPECT(hr_of(raw(device, 71)) == S_OK && mock->calls[71] == 1);  // not an Xbox slot: forwarded
+        EXPECT(hr_of(raw(device, 72)) == S_OK && mock->calls[72] == 1);  // not an Xbox slot: forwarded
     }
     EXPECT(release(device) == 0 && mock->refs == 0);
     std::printf("%s: environment slot overrides %s\n", g_label,
@@ -1980,6 +1987,122 @@ int check_slot70_raw_buffer() {
     shape = raw_shape(kBufferStart + 0x40, 0x100);
     raw(device, 70, word(&shape.resource), word(&shape.view), destination);
     EXPECT(mock->calls[18] == 6 && is_null_view(mock) && mock->calls[70] == 0);
+
+    g_buffer = nullptr;
+    EXPECT(release(device) == 0 && mock->refs == 0);
+    return 0;
+}
+
+// ---- 10c. Device slot 71: UAV from raw words, never PC CreateSamplerFeedbackUnorderedAccessView ----
+
+struct RawUavShape {
+    D3D12_RESOURCE_DESC resource;
+    struct {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC view;
+        D3D12_GPU_VIRTUAL_ADDRESS va;
+    } view;
+};
+
+RawUavShape raw_uav_shape(std::uint64_t va, std::uint64_t width, DXGI_FORMAT format = DXGI_FORMAT_R32_TYPELESS,
+                          UINT stride = 0, D3D12_BUFFER_UAV_FLAGS flags = D3D12_BUFFER_UAV_FLAG_RAW) {
+    RawUavShape shape{};
+    shape.resource.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    shape.resource.Width = width;
+    shape.resource.Height = 1;
+    shape.resource.DepthOrArraySize = 1;
+    shape.resource.MipLevels = 1;
+    shape.resource.SampleDesc.Count = 1;
+    shape.resource.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    shape.resource.Flags = static_cast<D3D12_RESOURCE_FLAGS>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | 0x20000);
+    shape.view.view.Format = format;
+    shape.view.view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    shape.view.view.Buffer.StructureByteStride = stride;
+    shape.view.view.Buffer.Flags = flags;
+    shape.view.va = va;
+    return shape;
+}
+
+bool is_null_uav_view(const Mock* mock) {
+    return mock->args[19][0] == 0 && mock->args[19][1] == 0 &&
+           mock->uav.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D && mock->uav.Format == DXGI_FORMAT_R8G8B8A8_UNORM;
+}
+
+int check_slot71() {
+    // Level 9 has the PC slot 71 (CreateSamplerFeedbackUnorderedAccessView); level 0 does not (44 PC slots).
+    // Neither may reach the PC slot.
+    for (const int level : {9, 0}) {
+        Mock* mock = nullptr;
+        void* device = make_device(mock, level, true);
+        EXPECT(device && xs::device_slot_overridden(71));
+        xs::reset_device_proxy_stats();
+        const std::uint32_t words[14] = {0x1000, 0};
+        const std::uint32_t view[12] = {};
+        const std::uint64_t destination = 0x7100;
+        raw(device, 71, word(words), word(view), destination);
+        EXPECT(mock->calls[71] == 0 && xs::device_slot_hits(71) == 1);
+        EXPECT(mock->calls[19] == 1 && mock->args[19][3] == destination && is_null_uav_view(mock));
+        // Zero destination does nothing.
+        raw(device, 71, word(words), word(view), 0);
+        EXPECT(mock->calls[71] == 0 && mock->calls[19] == 1);
+        EXPECT(release(device) == 0 && mock->refs == 0);
+    }
+    return 0;
+}
+
+int check_slot71_raw_buffer() {
+    Mock* mock = nullptr;
+    void* device = make_device(mock, 9, true);
+    EXPECT(device);
+    g_buffer = new_mock(Kind::resource);
+    g_buffer->refs = 1;
+    EXPECT(xs::set_device_resource_provider(device, &find_buffer));
+    const std::uint64_t destination = 0x7100;
+
+    // Raw buffer UAV at +0x40.
+    RawUavShape shape = raw_uav_shape(kBufferStart + 0x40, 0x100);
+    raw(device, 71, word(&shape.resource), word(&shape.view), destination);
+    EXPECT(mock->calls[71] == 0 && mock->calls[19] == 1 && mock->args[19][0] == word(g_buffer) &&
+           mock->args[19][1] == 0 && mock->args[19][3] == destination);
+    EXPECT(mock->uav.Format == DXGI_FORMAT_R32_TYPELESS && mock->uav.ViewDimension == D3D12_UAV_DIMENSION_BUFFER &&
+           (mock->uav.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) && mock->uav.Buffer.FirstElement == 0x10 &&
+           mock->uav.Buffer.NumElements == 0x40 && mock->uav.Buffer.StructureByteStride == 0 &&
+           mock->uav.Buffer.CounterOffsetInBytes == 0);
+    EXPECT(g_buffer->refs == 1);
+
+    // Structured buffer UAV clipped at buffer end.
+    shape = raw_uav_shape(kBufferStart + 0x380, 0x200, DXGI_FORMAT_UNKNOWN, 32, D3D12_BUFFER_UAV_FLAG_NONE);
+    raw(device, 71, word(&shape.resource), word(&shape.view), destination);
+    EXPECT(mock->calls[19] == 2 && mock->uav.Format == DXGI_FORMAT_UNKNOWN &&
+           mock->uav.ViewDimension == D3D12_UAV_DIMENSION_BUFFER &&
+           mock->uav.Buffer.Flags == D3D12_BUFFER_UAV_FLAG_NONE && mock->uav.Buffer.FirstElement == 0x1c &&
+           mock->uav.Buffer.NumElements == 4 && mock->uav.Buffer.StructureByteStride == 32);
+
+    // Typed buffer UAV (R32_UINT, 4-byte elements).
+    shape = raw_uav_shape(kBufferStart + 0x80, 0x40, DXGI_FORMAT_R32_UINT, 0, D3D12_BUFFER_UAV_FLAG_NONE);
+    raw(device, 71, word(&shape.resource), word(&shape.view), destination);
+    EXPECT(mock->calls[19] == 3 && mock->uav.Format == DXGI_FORMAT_R32_UINT &&
+           mock->uav.ViewDimension == D3D12_UAV_DIMENSION_BUFFER &&
+           mock->uav.Buffer.Flags == D3D12_BUFFER_UAV_FLAG_NONE && mock->uav.Buffer.FirstElement == 0x20 &&
+           mock->uav.Buffer.NumElements == 0x10 && mock->uav.Buffer.StructureByteStride == 0);
+
+    // VA outside known buffers, unaligned VA, counter offset, or no provider -> null UAV.
+    shape = raw_uav_shape(kBufferStart + kBufferSize + 0x40, 0x100);
+    raw(device, 71, word(&shape.resource), word(&shape.view), destination);
+    EXPECT(mock->calls[19] == 4 && is_null_uav_view(mock) && g_buffer->refs == 1);
+
+    shape = raw_uav_shape(kBufferStart + 2, 0x100);
+    raw(device, 71, word(&shape.resource), word(&shape.view), destination);
+    EXPECT(mock->calls[19] == 5 && is_null_uav_view(mock) && g_buffer->refs == 1);
+
+    shape = raw_uav_shape(kBufferStart + 0x40, 0x100, DXGI_FORMAT_UNKNOWN, 32, D3D12_BUFFER_UAV_FLAG_NONE);
+    shape.view.view.Buffer.CounterOffsetInBytes = 4096;
+    raw(device, 71, word(&shape.resource), word(&shape.view), destination);
+    EXPECT(mock->calls[19] == 6 && is_null_uav_view(mock) && g_buffer->refs == 1);
+
+    EXPECT(xs::set_device_resource_provider(device, nullptr));
+    shape = raw_uav_shape(kBufferStart + 0x40, 0x100);
+    raw(device, 71, word(&shape.resource), word(&shape.view), destination);
+    EXPECT(mock->calls[19] == 7 && is_null_uav_view(mock) && mock->calls[71] == 0);
 
     g_buffer = nullptr;
     EXPECT(release(device) == 0 && mock->refs == 0);
@@ -2768,17 +2891,19 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[1], "--env-slots") == 0) return run_env_slots(true);
         if (std::strcmp(argv[1], "--env-slots-invalid") == 0) return run_env_slots(false);
         if (std::strcmp(argv[1], "--env-slots-70") == 0) return run_env_slots(true, 70);
+        if (std::strcmp(argv[1], "--env-slots-71") == 0) return run_env_slots(true, 71);
         if (std::strcmp(argv[1], "--env-slots-74") == 0) return run_env_slots(true, 74);
+        if (std::strcmp(argv[1], "--slot-71") == 0) return (check_slot71() || check_slot71_raw_buffer()) ? 1 : 0;
         return run_fault_mode(argv[1]);
     }
     if (argc != 1) return 2;
     if (check_tail(true) || check_levels() || check_slot48() || check_fence1() || check_create_failures() ||
         check_open_shared() || check_alloc_failures() || check_allocators() || check_xbox_slots() ||
         check_custom_heap_properties() || check_lists() || check_signalx_detection() || check_list_tail_names() ||
-        check_descriptor_heap_hooks() || check_slot70() || check_slot70_raw_buffer() ||
-        check_committed_resource3_x() || check_render_target_sizes() || check_allocation_descriptions_cleaned() ||
-        check_committed_resource_leases() || check_slot74() || check_fence_completed_value() ||
-        check_list_cpu_handles())
+        check_descriptor_heap_hooks() || check_slot70() || check_slot70_raw_buffer() || check_slot71() ||
+        check_slot71_raw_buffer() || check_committed_resource3_x() || check_render_target_sizes() ||
+        check_allocation_descriptions_cleaned() || check_committed_resource_leases() || check_slot74() ||
+        check_fence_completed_value() || check_list_cpu_handles())
         return 1;
     if (check_placed_resource_x()) return 1;
     std::printf("xs_proxy_mock_test: PASS (%d allocations refused on purpose)\n", g_failed_news);

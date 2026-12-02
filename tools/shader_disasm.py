@@ -95,7 +95,10 @@ def disasm(code: bytes, mcpu: str, backend: str = "llvm-mc", wave32: bool = True
         return asm, bad, ""
     text = " ".join(f"0x{b:02x}" for b in code)
     try:
-        p = subprocess.run(MC + ["--disassemble", f"-triple={TRIPLE}", f"-mcpu={mcpu}", "-show-encoding"],
+        cmd = MC + ["--disassemble", f"-triple={TRIPLE}", f"-mcpu={mcpu}", "-show-encoding"]
+        if not wave32:
+            cmd.append("-mattr=+wavefrontsize64")
+        p = subprocess.run(cmd,
                            input=text, capture_output=True, text=True, errors="replace",
                            creationflags=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
     except OSError as e:
