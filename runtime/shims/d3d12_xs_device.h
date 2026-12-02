@@ -176,6 +176,9 @@ D3D12_CPU_DESCRIPTOR_HANDLE translate_cpu_descriptor_handle(const void* device, 
 // Registers a dirty-page shadow tracker for a mirrored shader-visible custom-backed descriptor heap.
 using DescriptorHeapMirrorHook = void (*)(const void* custom_src, void* real_dst, std::size_t byte_size);
 void set_descriptor_heap_mirror_hook(DescriptorHeapMirrorHook hook);
+// Flushes mirrored shader-visible descriptor shadows before CopyDescriptors reads from them.
+using DescriptorHeapSyncHook = void (*)();
+void set_descriptor_heap_sync_hook(DescriptorHeapSyncHook hook);
 
 // Number of PC vtable slots the proxy forwards (detected from the interfaces the PC device supports).
 unsigned device_proxy_slot_count(const void* device);

@@ -10,7 +10,10 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -21,6 +24,23 @@
 
 namespace gabriela {
 
+inline VkDeviceSize indirect_mesh_storage_bytes(VkDeviceSize default_bytes) {
+    static const std::uint64_t override_mb = []() -> std::uint64_t {
+#ifdef _WIN32
+        char value[24]{};
+        std::size_t length = 0;
+        if (getenv_s(&length, value, sizeof(value), "GABRIELA_INDIRECT_MESH_MB") != 0 || !length) return 0ull;
+#else
+        const char* value = std::getenv("GABRIELA_INDIRECT_MESH_MB");
+        if (!value || !*value) return 0ull;
+#endif
+        const unsigned long parsed = std::strtoul(value, nullptr, 10);
+        return std::uint64_t(std::min<unsigned long>(parsed, 2048ul));
+    }();
+    const VkDeviceSize target = override_mb ? (VkDeviceSize(override_mb) << 20) : default_bytes;
+    return std::max<VkDeviceSize>(4u << 20, target);
+}
+
 struct IndirectMeshDispatch {
     VkBuffer args = VK_NULL_HANDLE;
     VkDeviceSize args_offset = 0;
@@ -28,6 +48,9 @@ struct IndirectMeshDispatch {
     VkDeviceSize count_offset = 0;
     VkBuffer cmds = VK_NULL_HANDLE;
     VkDeviceSize cmds_offset = 0;
+    VkDeviceSize stats_offset = 0;
+    VkBuffer host_stats_buffer = VK_NULL_HANDLE;
+    VkDeviceSize host_stats_offset = 0;
     VkBuffer scratch = VK_NULL_HANDLE;
     VkDeviceSize scratch_offset = 0;
     VkDeviceSize scratch_bytes = 0;
@@ -51,12 +74,38 @@ class IndirectMeshPreparer {
         VkDeviceSize size = 0;
         VkDeviceSize used = 0;
     };
+    struct StatsSlot {
+        std::uint32_t area = 0;
+        std::uint32_t index = 0;
+    };
+    struct StatsArea {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        std::uint8_t* host = nullptr;
+        std::uint32_t slots = 0;
+        static constexpr std::uint32_t kSlotBytes = 32;
+    };
+    static constexpr std::uint32_t kStatsBytes = StatsArea::kSlotBytes;
+    static constexpr std::uint32_t kSlotsPerArea = 64;
+    static constexpr std::uint32_t kMaxStatsAreas = 64;
+    static constexpr std::uint32_t kNoSlot = UINT32_MAX;
 
 public:
+    struct Counters {
+        std::uint64_t calls = 0;
+        std::uint64_t records_active = 0;
+        std::uint64_t records_dispatched = 0;
+        std::uint64_t records_dropped_budget = 0;
+        std::uint64_t records_dropped_dim = 0;
+        std::uint64_t records_zero = 0;
+        std::uint32_t max_groups_asked = 0;
+        std::uint32_t min_groups_limit = 0;
+    };
+
     class Batch {
     public:
         Batch(IndirectMeshPreparer& owner) : owner_(owner) {}
-        ~Batch() { owner_.release(std::move(chunks_), std::move(pools_)); }
+        ~Batch() { owner_.release(std::move(chunks_), std::move(pools_), std::move(stat_slots_), true); }
         Batch(const Batch&) = delete;
         Batch& operator=(const Batch&) = delete;
 
@@ -71,15 +120,22 @@ public:
             const VkDeviceSize align = std::max<VkDeviceSize>(4, owner_.min_ssbo_alignment_);
             const VkDeviceSize cmd_align = std::max<VkDeviceSize>(256, align);
             const VkDeviceSize cmd_bytes = VkDeviceSize(max_count) * 48u;
+            const VkDeviceSize stats_delta = ((cmd_bytes + align - 1u) / align) * align;
             VkBuffer cmds = VK_NULL_HANDLE;
             VkDeviceSize cmds_offset = 0;
-            if (!allocate_cmds(cmd_bytes, cmd_align, cmds, cmds_offset)) return false;
+            if (!allocate_cmds(stats_delta + kStatsBytes, cmd_align, cmds, cmds_offset)) return false;
 
             VkDescriptorSet args_set = VK_NULL_HANDLE;
             VkDescriptorSet clear_set = VK_NULL_HANDLE;
             if (!allocate_set(owner_.args_set_layout_, args_set) ||
                 !allocate_set(owner_.clear_set_layout_, clear_set))
                 return false;
+
+            StatsSlot slot{kNoSlot, 0};
+            VkBuffer host_stats_buffer = VK_NULL_HANDLE;
+            const bool has_host_stats = owner_.claim_stats_slot(slot, host_stats_buffer);
+            if (has_host_stats) stat_slots_.push_back(slot);
+            owner_.note_call(max_groups);
 
             const VkDeviceSize aligned_args = (args_offset / align) * align;
             const VkDeviceSize args_range =
@@ -92,21 +148,24 @@ public:
             const VkDescriptorBufferInfo args_info{args, aligned_args, args_range};
             const VkDescriptorBufferInfo count_info{count ? count : args, aligned_count, count_range};
             const VkDescriptorBufferInfo cmds_info{cmds, cmds_offset, cmd_bytes};
+            const VkDescriptorBufferInfo stats_info{cmds, cmds_offset + stats_delta, kStatsBytes};
             const VkDescriptorBufferInfo scratch_info{scratch, aligned_scratch, scratch_range};
 
-            const VkWriteDescriptorSet writes[5] = {
+            const VkWriteDescriptorSet writes[6] = {
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, args_set, 0, 0, 1,
                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &args_info, nullptr},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, args_set, 1, 0, 1,
                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &count_info, nullptr},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, args_set, 2, 0, 1,
                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &cmds_info, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, args_set, 3, 0, 1,
+                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &stats_info, nullptr},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, clear_set, 0, 0, 1,
                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &cmds_info, nullptr},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, clear_set, 1, 0, 1,
                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &scratch_info, nullptr},
             };
-            owner_.vk_.vkUpdateDescriptorSets(owner_.device_, 5, writes, 0, nullptr);
+            owner_.vk_.vkUpdateDescriptorSets(owner_.device_, 6, writes, 0, nullptr);
 
             out.args = args;
             out.args_offset = args_offset;
@@ -114,6 +173,9 @@ public:
             out.count_offset = count_offset;
             out.cmds = cmds;
             out.cmds_offset = cmds_offset;
+            out.stats_offset = cmds_offset + stats_delta;
+            out.host_stats_buffer = has_host_stats ? host_stats_buffer : VK_NULL_HANDLE;
+            out.host_stats_offset = has_host_stats ? VkDeviceSize(slot.index) * StatsArea::kSlotBytes : 0;
             out.scratch = scratch;
             out.scratch_offset = scratch_offset;
             out.scratch_bytes = scratch_bytes;
@@ -172,6 +234,7 @@ public:
         IndirectMeshPreparer& owner_;
         std::vector<Chunk> chunks_;
         std::vector<VkDescriptorPool> pools_;
+        std::vector<StatsSlot> stat_slots_;
     };
 
     IndirectMeshPreparer(PFN_vkGetDeviceProcAddr get, VkDevice device,
@@ -183,6 +246,11 @@ public:
     ~IndirectMeshPreparer() {
         if (!loaded_) return;
         for (const auto& chunk : spare_chunks_) destroy_chunk(chunk);
+        for (const auto& area : stats_areas_) {
+            if (area.host && area.memory) vk_.vkUnmapMemory(device_, area.memory);
+            if (area.buffer) vk_.vkDestroyBuffer(device_, area.buffer, nullptr);
+            if (area.memory) vk_.vkFreeMemory(device_, area.memory, nullptr);
+        }
         for (VkDescriptorPool pool : spare_pools_) vk_.vkDestroyDescriptorPool(device_, pool, nullptr);
         if (args_pipeline_) vk_.vkDestroyPipeline(device_, args_pipeline_, nullptr);
         if (clear_pipeline_) vk_.vkDestroyPipeline(device_, clear_pipeline_, nullptr);
@@ -198,8 +266,19 @@ public:
     bool loaded() const { return loaded_; }
     std::unique_ptr<Batch> batch() { return std::make_unique<Batch>(*this); }
 
+    Counters counters() const {
+        std::lock_guard lock(mutex_);
+        return counters_;
+    }
+
     void emit_args(VkCommandBuffer cb, const IndirectMeshDispatch& job) const {
         if (!job.prepared || !args_pipeline_) return;
+        vk_.vkCmdFillBuffer(cb, job.cmds, job.stats_offset, kStatsBytes, 0);
+        VkMemoryBarrier before_stats{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        before_stats.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        before_stats.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vk_.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                                 &before_stats, 0, nullptr, 0, nullptr);
         const std::uint32_t pc[8] = {
             job.max_count,
             job.stride / 4u,
@@ -215,6 +294,15 @@ public:
                                     nullptr);
         vk_.vkCmdPushConstants(cb, args_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
         vk_.vkCmdDispatch(cb, (job.max_count + 63u) / 64u, 1u, 1u);
+        if (job.host_stats_buffer) {
+            VkMemoryBarrier copy_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            copy_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            copy_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            vk_.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
+                                     &copy_barrier, 0, nullptr, 0, nullptr);
+            const VkBufferCopy copy{job.stats_offset, job.host_stats_offset, kStatsBytes};
+            vk_.vkCmdCopyBuffer(cb, job.cmds, job.host_stats_buffer, 1, &copy);
+        }
     }
 
     void emit_clear(VkCommandBuffer cb, const IndirectMeshDispatch& job, std::uint32_t index) const {
@@ -231,12 +319,14 @@ private:
     struct Functions {
 #define GABRIELA_IMESH_FUNCS(X)                                                                           \
     X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkAllocateMemory)             \
-    X(vkBindBufferMemory) X(vkFreeMemory) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout)  \
+    X(vkBindBufferMemory) X(vkFreeMemory) X(vkMapMemory) X(vkUnmapMemory)                                 \
+    X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout)                                        \
     X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreateShaderModule) X(vkDestroyShaderModule) \
     X(vkCreateComputePipelines) X(vkDestroyPipeline) X(vkCreateDescriptorPool)                            \
     X(vkDestroyDescriptorPool) X(vkResetDescriptorPool) X(vkAllocateDescriptorSets)                       \
-    X(vkUpdateDescriptorSets) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdPushConstants)       \
-    X(vkCmdDispatch) X(vkCmdDispatchIndirect)
+    X(vkUpdateDescriptorSets) X(vkCmdPipelineBarrier) X(vkCmdFillBuffer) X(vkCmdCopyBuffer)             \
+    X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdDispatch)                \
+    X(vkCmdDispatchIndirect)
 #define GABRIELA_IMESH_MEMBER(name) PFN_##name name = nullptr;
         GABRIELA_IMESH_FUNCS(GABRIELA_IMESH_MEMBER)
 #undef GABRIELA_IMESH_MEMBER
@@ -256,7 +346,7 @@ private:
         std::lock_guard lock(mutex_);
         if (args_pipeline_ && clear_pipeline_) return true;
         if (!loaded_) return false;
-        if (!create_layout_and_pipeline(3, 32, indirect_mesh_args_spirv, sizeof(indirect_mesh_args_spirv),
+        if (!create_layout_and_pipeline(4, 32, indirect_mesh_args_spirv, sizeof(indirect_mesh_args_spirv),
                                         args_set_layout_, args_pipeline_layout_, args_pipeline_))
             return false;
         if (!create_layout_and_pipeline(2, 8, indirect_mesh_clear_spirv, sizeof(indirect_mesh_clear_spirv),
@@ -269,7 +359,7 @@ private:
                                     const std::uint32_t* code, std::size_t code_bytes,
                                     VkDescriptorSetLayout& set_layout, VkPipelineLayout& pipeline_layout,
                                     VkPipeline& pipeline) {
-        VkDescriptorSetLayoutBinding bindings[3]{};
+        VkDescriptorSetLayoutBinding bindings[4]{};
         for (std::uint32_t i = 0; i < bindings_count; ++i) {
             bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         }
@@ -296,6 +386,21 @@ private:
         return r == VK_SUCCESS;
     }
 
+    std::uint32_t find_memory_type(std::uint32_t bits, VkMemoryPropertyFlags required,
+                                   VkMemoryPropertyFlags preferred = 0) const noexcept {
+        for (const VkMemoryPropertyFlags want : {required | preferred, required}) {
+            for (std::uint32_t i = 0; i < memory_.memoryTypeCount; ++i) {
+                if ((bits & (1u << i)) && (memory_.memoryTypes[i].propertyFlags & want) == want) return i;
+            }
+        }
+        if (!required) {
+            for (std::uint32_t i = 0; i < memory_.memoryTypeCount; ++i) {
+                if (bits & (1u << i)) return i;
+            }
+        }
+        return UINT32_MAX;
+    }
+
     VkDescriptorPool acquire_pool() {
         {
             std::lock_guard lock(mutex_);
@@ -306,7 +411,7 @@ private:
             }
         }
         constexpr std::uint32_t kSetsPerPool = 128;
-        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSetsPerPool * 3u};
+        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSetsPerPool * 4u};
         const VkDescriptorPoolCreateInfo pool_info{
             VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kSetsPerPool, 1, &size};
         VkDescriptorPool pool = VK_NULL_HANDLE;
@@ -329,26 +434,11 @@ private:
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         info.size = bytes;
         info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-                     VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         if (vk_.vkCreateBuffer(device_, &info, nullptr, &out.buffer) != VK_SUCCESS) return false;
         VkMemoryRequirements req{};
         vk_.vkGetBufferMemoryRequirements(device_, out.buffer, &req);
-        std::uint32_t type = UINT32_MAX;
-        for (std::uint32_t i = 0; i < memory_.memoryTypeCount; ++i) {
-            if ((req.memoryTypeBits & (1u << i)) &&
-                (memory_.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
-                type = i;
-                break;
-            }
-        }
-        if (type == UINT32_MAX) {
-            for (std::uint32_t i = 0; i < memory_.memoryTypeCount; ++i) {
-                if (req.memoryTypeBits & (1u << i)) {
-                    type = i;
-                    break;
-                }
-            }
-        }
+        const std::uint32_t type = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         if (type == UINT32_MAX) {
             destroy_chunk(out);
             return false;
@@ -364,7 +454,61 @@ private:
         return true;
     }
 
-    void release(std::vector<Chunk> chunks, std::vector<VkDescriptorPool> pools) {
+    bool make_stats_area_locked() {
+        if (!loaded_ || stats_areas_.size() >= kMaxStatsAreas) return false;
+        StatsArea area{};
+        area.slots = kSlotsPerArea;
+        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        info.size = VkDeviceSize(area.slots) * StatsArea::kSlotBytes;
+        info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        auto cleanup = [&]() {
+            if (area.host && area.memory) vk_.vkUnmapMemory(device_, area.memory);
+            if (area.buffer) vk_.vkDestroyBuffer(device_, area.buffer, nullptr);
+            if (area.memory) vk_.vkFreeMemory(device_, area.memory, nullptr);
+            area = {};
+        };
+        if (vk_.vkCreateBuffer(device_, &info, nullptr, &area.buffer) != VK_SUCCESS) return false;
+        VkMemoryRequirements req{};
+        vk_.vkGetBufferMemoryRequirements(device_, area.buffer, &req);
+        const std::uint32_t type = find_memory_type(
+            req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (type == UINT32_MAX) {
+            cleanup();
+            return false;
+        }
+        const VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, type};
+        if (vk_.vkAllocateMemory(device_, &alloc, nullptr, &area.memory) != VK_SUCCESS ||
+            vk_.vkBindBufferMemory(device_, area.buffer, area.memory, 0) != VK_SUCCESS ||
+            vk_.vkMapMemory(device_, area.memory, 0, info.size, 0, reinterpret_cast<void**>(&area.host)) != VK_SUCCESS) {
+            cleanup();
+            return false;
+        }
+        std::memset(area.host, 0, std::size_t(info.size));
+        const auto area_index = std::uint32_t(stats_areas_.size());
+        for (std::uint32_t i = 0; i < area.slots; ++i) free_stats_slots_.push_back({area_index, i});
+        stats_areas_.push_back(area);
+        return true;
+    }
+
+    bool claim_stats_slot(StatsSlot& out, VkBuffer& out_buffer) {
+        std::lock_guard lock(mutex_);
+        if (free_stats_slots_.empty() && !make_stats_area_locked()) return false;
+        out = free_stats_slots_.back();
+        free_stats_slots_.pop_back();
+        out_buffer = stats_areas_[out.area].buffer;
+        return true;
+    }
+
+    void note_call(std::uint32_t max_groups) {
+        std::lock_guard lock(mutex_);
+        ++counters_.calls;
+        counters_.min_groups_limit =
+            counters_.min_groups_limit == 0 ? max_groups : std::min(counters_.min_groups_limit, max_groups);
+    }
+
+    void release(std::vector<Chunk> chunks, std::vector<VkDescriptorPool> pools,
+                 std::vector<StatsSlot> stat_slots, bool read) {
         std::lock_guard lock(mutex_);
         for (const auto& c : chunks) {
             if (spare_chunks_.size() < 4) spare_chunks_.push_back(c);
@@ -374,6 +518,37 @@ private:
             vk_.vkResetDescriptorPool(device_, p, 0);
             if (spare_pools_.size() < 4) spare_pools_.push_back(p);
             else vk_.vkDestroyDescriptorPool(device_, p, nullptr);
+        }
+        std::uint64_t batch_dropped_budget = 0;
+        std::uint64_t batch_dropped_dim = 0;
+        for (const StatsSlot& slot : stat_slots) {
+            if (read && slot.area < stats_areas_.size() && slot.index < stats_areas_[slot.area].slots) {
+                auto* words = reinterpret_cast<std::uint32_t*>(
+                    stats_areas_[slot.area].host + std::size_t(slot.index) * StatsArea::kSlotBytes);
+                counters_.records_active += words[0];
+                counters_.records_dispatched += words[1];
+                counters_.records_dropped_budget += words[2];
+                counters_.records_dropped_dim += words[3];
+                counters_.records_zero += words[4];
+                counters_.max_groups_asked = std::max(counters_.max_groups_asked, words[5]);
+                batch_dropped_budget += words[2];
+                batch_dropped_dim += words[3];
+                std::memset(words, 0, StatsArea::kSlotBytes);
+            }
+            free_stats_slots_.push_back(slot);
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (read && (batch_dropped_budget || batch_dropped_dim) && now >= next_report_) {
+            next_report_ = now + std::chrono::seconds(10);
+            std::fprintf(stderr,
+                         "[rt] indirect mesh: calls=%llu active=%llu dispatched=%llu dropped_budget=%llu "
+                         "dropped_dim=%llu max_groups_asked=%u limit=%u\n",
+                         static_cast<unsigned long long>(counters_.calls),
+                         static_cast<unsigned long long>(counters_.records_active),
+                         static_cast<unsigned long long>(counters_.records_dispatched),
+                         static_cast<unsigned long long>(counters_.records_dropped_budget),
+                         static_cast<unsigned long long>(counters_.records_dropped_dim),
+                         counters_.max_groups_asked, counters_.min_groups_limit);
         }
     }
 
@@ -387,7 +562,7 @@ private:
     VkDeviceSize min_ssbo_alignment_;
     Functions vk_;
     bool loaded_ = false;
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     VkDescriptorSetLayout args_set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout args_pipeline_layout_ = VK_NULL_HANDLE;
     VkPipeline args_pipeline_ = VK_NULL_HANDLE;
@@ -396,6 +571,10 @@ private:
     VkPipeline clear_pipeline_ = VK_NULL_HANDLE;
     std::vector<Chunk> spare_chunks_;
     std::vector<VkDescriptorPool> spare_pools_;
+    std::vector<StatsArea> stats_areas_;
+    std::vector<StatsSlot> free_stats_slots_;
+    Counters counters_{};
+    std::chrono::steady_clock::time_point next_report_{};
 };
 
 }  // namespace gabriela

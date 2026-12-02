@@ -1,0 +1,157 @@
+// Clamp the arguments of one D3D12 ExecuteIndirect batch on the GPU before the indirect command reads them.
+// Adapted from Mandy (runtime/src/indirect_clamp.comp) for Gabriela: copies active records into scratch with
+// bounded draw/index/instance/dispatch counts and enforces a shared per-command-list work budget (2^27 units) so
+// uninitialized or garbage indirect arguments cannot trigger a GPU timeout (TDR / device lost).
+#version 460
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ArgsIn { uint data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer CountIn { uint data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer ArgsOut { uint data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer CountOut { uint data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Stats { uint data[]; };
+
+layout(push_constant) uniform Params {
+    ArgsIn arguments;    // the first record of this chunk
+    CountIn count;       // the D3D12 count buffer, or 0
+    ArgsOut records_out; // this chunk's clamped records, compact
+    CountOut count_out;  // the clamped count word for a counted draw
+    Stats stats;         // clamped records, bounded counts, over-budget records, zeroed records
+    Stats list_budget;
+    uint kind;           // 0 draw, 1 draw indexed, 2 dispatch, 3 mesh dispatch (gabriela::IndirectKind)
+    uint stride_words;   // the D3D12 record stride in words
+    uint records;        // records in this chunk
+    uint first_record;   // the record index this chunk starts at
+    uint max_records;    // max_command_count of the ExecuteIndirect call
+    uint flags;          // bit 0: counted; bits 1..16: optional per-dispatch group budget
+    uint max_x;          // the device's maxComputeWorkGroupCount per axis
+    uint max_y;
+    uint max_z;
+    uint reserved;
+} p;
+
+const uint max_vertices = 1u << 24u;          // vertices or indices in one draw
+const uint unfilled_draw = 1u << 23u;         // unfilled sentinel: runs empty and costs 0
+const uint max_vertex_instances = 1u << 26u;  // vertex (or index) count * instance count
+const uint max_mesh_dimension = 65535u;       // groups in a mesh dispatch's x
+const uint max_groups = 1u << 20u;            // groups in one dispatch or mesh dispatch
+const uint narrow_groups = 65535u;            // counter threshold for wide dispatches
+const uint budget = 1u << 27u;                // work units across the command list
+
+bool charge(uint cost) {
+    if (cost == 0u) return true;
+    uint before = atomicAdd(p.list_budget.data[0], 0u);
+    while (before < budget) {
+        const uint room = budget - before;
+        if (cost > room) return false;
+        const uint next = before + cost;
+        const uint previous = atomicCompSwap(p.list_budget.data[0], before, next);
+        if (previous == before) return true;
+        before = previous;
+    }
+    return false;
+}
+
+void main() {
+    const uint local = gl_GlobalInvocationID.x;
+    if (local >= p.records) return;
+    const uint global = p.first_record + local;
+    const uint out_words = p.kind <= 1u ? (p.kind == 0u ? 4u : 5u) : 3u;
+    const uint out_base = local * out_words;
+
+    const bool counted = (p.flags & 1u) != 0u;
+    uint effective = p.max_records;
+    if (counted) {
+        const uint asked = p.count.data[0];
+        effective = min(effective, asked);
+        if (global == 0u) {
+            p.count_out.data[0] = effective;
+            if (asked != effective) atomicAdd(p.stats.data[1], 1u);
+        }
+    }
+    if (global >= effective) {
+        for (uint i = 0u; i < out_words; ++i) p.records_out.data[out_base + i] = 0u;
+        return;
+    }
+
+    const uint src = local * p.stride_words;
+    bool unfilled = true;
+    for (uint i = 0u; i < out_words; ++i)
+        unfilled = unfilled && p.arguments.data[src + i] == 0xffffffffu;
+    if (unfilled || (p.kind == 3u && p.arguments.data[src] == 0xffffffffu)) {
+        for (uint i = 0u; i < out_words; ++i) p.records_out.data[out_base + i] = 0u;
+        atomicAdd(p.stats.data[0], 1u);
+        atomicAdd(p.stats.data[3], 1u);
+        return;
+    }
+
+    uint words[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    uint cost = 0u;
+    uint clamped = 0u;
+    if (p.kind <= 1u) {
+        const uint count = p.arguments.data[src];
+        const uint instances = p.arguments.data[src + 1u];
+        uint index_count = count >= unfilled_draw ? 0u : min(count, max_vertices);
+        uint instance_count = min(instances, max_vertex_instances / max(index_count, 1u));
+        if (index_count == 0u) instance_count = 0u;
+        clamped = index_count != count || instance_count != instances ? 1u : 0u;
+        cost = index_count * instance_count;
+        words[0] = index_count;
+        words[1] = instance_count;
+        words[2] = p.arguments.data[src + 2u];
+        words[3] = p.arguments.data[src + 3u];
+        if (p.kind == 1u) words[4] = p.arguments.data[src + 4u];
+    } else {
+        const uint asked_x = p.arguments.data[src];
+        const uint asked_y = p.arguments.data[src + 1u];
+        const uint asked_z = p.arguments.data[src + 2u];
+        if (p.kind == 3u) {
+            atomicAdd(p.stats.data[8], 1u);
+            if (asked_y > 1u || asked_z > 1u) {
+                atomicAdd(p.stats.data[9], 1u);
+                atomicMax(p.stats.data[10], asked_y);
+                atomicMax(p.stats.data[11], asked_z);
+            }
+        }
+        const uvec3 limit = p.kind == 3u ? uvec3(max_mesh_dimension, 1u, 1u) : max(uvec3(p.max_x, p.max_y, p.max_z), uvec3(1u));
+        uint x = min(asked_x, limit.x);
+        uint y = min(asked_y, limit.y);
+        uint z = min(asked_z, limit.z);
+        if (p.kind == 3u) { y = 1u; z = 1u; }
+        const bool past_device = p.kind != 3u && (x != asked_x || y != asked_y || z != asked_z);
+        const uint groups = p.flags >> 1u;
+        if (groups != 0u && x != 0u && y != 0u && z != 0u) {
+            x = min(x, groups);
+            y = min(y, groups / x);
+            z = min(z, groups / x / y);
+        }
+        if (x != 0u && y != 0u && z != 0u && (x > max_groups || y > max_groups / x || z > max_groups / x / y)) {
+            x = 0u;
+            y = 0u;
+            z = 0u;
+        }
+        if (p.kind != 3u) {
+            atomicAdd(p.stats.data[15], 1u);
+            if (x > narrow_groups) atomicAdd(p.stats.data[12], 1u);
+            atomicMax(p.stats.data[13], x);
+            if (past_device && x != 0u) atomicAdd(p.stats.data[14], 1u);
+        }
+        clamped = x != asked_x || y != asked_y || z != asked_z ? 1u : 0u;
+        cost = x * y * z * (p.kind == 3u ? 128u : 64u);
+        words[0] = x;
+        words[1] = y;
+        words[2] = z;
+    }
+
+    if (cost != 0u && !charge(cost)) {
+        clamped = 1u;
+        atomicAdd(p.stats.data[2], 1u);
+        words = uint[5](0u, 0u, 0u, 0u, 0u);
+    }
+    if (clamped != 0u) {
+        atomicAdd(p.stats.data[0], 1u);
+        if (words[0] == 0u) atomicAdd(p.stats.data[3], 1u);
+    }
+    for (uint i = 0u; i < out_words; ++i) p.records_out.data[out_base + i] = words[i];
+}

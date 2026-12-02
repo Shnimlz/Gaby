@@ -9,6 +9,8 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(std430, set = 0, binding = 0) readonly buffer Args { uint args[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Count { uint count_words[]; };
 layout(std430, set = 0, binding = 2) writeonly buffer Out { uint out_words[]; };
+// stats[0..5]: active, dispatched, dropped_budget, dropped_dim, zero, max_groups_asked
+layout(std430, set = 0, binding = 3) buffer Stats { uint stats[]; };
 
 layout(push_constant) uniform Constants {
     uint max_count;
@@ -51,26 +53,34 @@ void main() {
         emit_empty(out_base);
         return;
     }
+    atomicAdd(stats[0], 1u);
 
     uint arg_base = pc.args_word_offset + i * pc.stride_words;
     uint gx = args[arg_base + 0u];
     uint gy = args[arg_base + 1u];
     uint gz = args[arg_base + 2u];
 
-    if (gx == 0u || gy == 0u || gz == 0u || gx > 65535u || gy > 65535u || gz > 65535u) {
+    if (gx == 0u || gy == 0u || gz == 0u) {
+        atomicAdd(stats[4], 1u);
         emit_empty(out_base);
         return;
     }
-    if (gx > pc.max_groups / gy) {
+    if (gx > 65535u || gy > 65535u || gz > 65535u) {
+        atomicAdd(stats[3], 1u);
+        atomicMax(stats[5], 0xffffffffu);
         emit_empty(out_base);
         return;
     }
     uint gxy = gx * gy;
-    if (gxy > pc.max_groups / gz) {
+    uint asked_groups = (gxy > (0xffffffffu / gz)) ? 0xffffffffu : (gxy * gz);
+    atomicMax(stats[5], asked_groups);
+    if (gx > pc.max_groups / gy || gxy > pc.max_groups / gz) {
+        atomicAdd(stats[2], 1u);
         emit_empty(out_base);
         return;
     }
 
+    atomicAdd(stats[1], 1u);
     uint groups = gxy * gz;
     uint vertices = groups * pc.max_prims * 3u;
     uint dwords = (groups * pc.slot_bytes + 3u) >> 2;

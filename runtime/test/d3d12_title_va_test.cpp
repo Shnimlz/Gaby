@@ -708,10 +708,14 @@ int check_direct_heap_and_va_guards(Context& c, int& checks) {
 }
 
 void* g_mirrored_heap_backing = nullptr;
+std::vector<void*> g_extra_heap_backings;
 
 void* mirrored_heap_alloc(std::size_t bytes, std::uint64_t) {
     void* p = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    g_mirrored_heap_backing = p;
+    if (!g_mirrored_heap_backing)
+        g_mirrored_heap_backing = p;
+    else if (p)
+        g_extra_heap_backings.push_back(p);
     return p;
 }
 
@@ -930,6 +934,55 @@ int check_mirrored_descriptor_heap_va_guards(Context& c, int& checks) {
         EXPECT(!race_failed.load(std::memory_order_relaxed));
     }
 
+    // CopyDescriptors / CopyDescriptorsSimple into a mirrored SHADER_VISIBLE heap must sync custom sources and
+    // sanitize destination V#s immediately (both from a custom CPU-only staging heap and from dirty mirrored pages).
+    {
+        rt::d3d12_xs::set_descriptor_heap_allocator(mirrored_heap_alloc, mirrored_heap_free);
+        D3D12_DESCRIPTOR_HEAP_DESC stage_desc{};
+        stage_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        stage_desc.NumDescriptors = 8;
+        stage_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        Ref<ID3D12DescriptorHeap> cpu_stage;
+        EXPECT(SUCCEEDED(c.device->CreateDescriptorHeap(&stage_desc, IID_PPV_ARGS(&cpu_stage.p))));
+        rt::d3d12_xs::set_descriptor_heap_allocator(nullptr, nullptr);
+        const std::uint64_t stage_cpu = reinterpret_cast<XboxHeapHandleFn>(slot(cpu_stage.p, 9))(cpu_stage.p);
+
+        g::Buffer stage_valid{};
+        stage_valid.address = block_va + 0x5000;
+        stage_valid.stride = 16;
+        stage_valid.num_records = 4;
+        stage_valid.oob_select = g::OobSelect::structured_with_offset;
+        write_words(stage_cpu + 0 * inc, encode_res_level(stage_valid));
+
+        g::Buffer stage_oversize{};
+        stage_oversize.address = oversize_va;
+        stage_oversize.num_records = std::uint32_t(kOversizeBytes);
+        stage_oversize.oob_select = g::OobSelect::raw;
+        write_words(stage_cpu + 1 * inc, encode_res_level(stage_oversize));
+
+        c.device->CopyDescriptorsSimple(2, D3D12_CPU_DESCRIPTOR_HANDLE{shadow_cpu + 30 * inc},
+                                        D3D12_CPU_DESCRIPTOR_HANDLE{stage_cpu},
+                                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        EXPECT(vsharp_base(real_slot_ptr(30)) < c.arena);
+        g::BufferWords blocked_copied{};
+        std::memcpy(blocked_copied.data(), reinterpret_cast<const void*>(real_slot_ptr(31)), sizeof(blocked_copied));
+        EXPECT((blocked_copied[0] | blocked_copied[1] | blocked_copied[2] | blocked_copied[3]) == 0);
+
+        // Dirty a shader-visible mirrored source slot via direct CPU store and CopyDescriptors from it before submit.
+        g::Buffer dirty_src{};
+        dirty_src.address = block_va + 0x6000;
+        dirty_src.stride = 16;
+        dirty_src.num_records = 4;
+        dirty_src.oob_select = g::OobSelect::structured_with_offset;
+        write_words(shadow_cpu + 32 * inc, encode_res_level(dirty_src));
+        const D3D12_CPU_DESCRIPTOR_HANDLE dst_ranges[] = {{shadow_cpu + 33 * inc}};
+        const D3D12_CPU_DESCRIPTOR_HANDLE src_ranges[] = {{shadow_cpu + 32 * inc}};
+        const UINT range_sizes[] = {1};
+        c.device->CopyDescriptors(1, dst_ranges, range_sizes, 1, src_ranges, range_sizes,
+                                  D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        EXPECT(vsharp_base(real_slot_ptr(33)) < c.arena);
+    }
+
     aliases.remove_title_memory(split_va);
     aliases.remove_title_memory(reserved_va);
     aliases.remove_title_memory(oversize_va);
@@ -942,7 +995,7 @@ int check_mirrored_descriptor_heap_va_guards(Context& c, int& checks) {
     VirtualFree(big_buf, 0, MEM_RELEASE);
     VirtualFree(untracked, 0, MEM_RELEASE);
     VirtualFree(block, 0, MEM_RELEASE);
-    checks += 12;
+    checks += 15;
     return 0;
 }
 
@@ -1041,6 +1094,8 @@ int main() {
         VirtualFree(g_mirrored_heap_backing, 0, MEM_RELEASE);
         g_mirrored_heap_backing = nullptr;
     }
+    for (void* extra : g_extra_heap_backings) VirtualFree(extra, 0, MEM_RELEASE);
+    g_extra_heap_backings.clear();
     if (d.validation_errors()) {
         std::fprintf(stderr, "%u validation errors\n", d.validation_errors());
         return 1;

@@ -19,6 +19,7 @@
 #include "vulkan_depth24.h"
 #include "vulkan_hang_diag.h"
 #include "vulkan_indirect_dispatch_count.h"
+#include "vulkan_indirect_clamp.h"
 #include "vulkan_indirect_mesh.h"
 #include "vulkan_scratch.h"
 #include "vulkan_title_image_pool.h"
@@ -1128,6 +1129,21 @@ public:
         indirect_mesh_ = std::make_unique<IndirectMeshPreparer>(get, device_, memory, limits);
         replay_.max_indirect_mesh_storage = limits.maxStorageBufferRange;
     }
+    void configure_indirect_clamp(PFN_vkGetDeviceProcAddr get, const VkPhysicalDeviceMemoryProperties& memory,
+                                  const VkPhysicalDeviceLimits& limits, IndirectArgumentClamp::Allocate allocate,
+                                  std::vector<std::uint32_t> families = {}) {
+        std::unique_lock lock(resource_mutex_);
+        indirect_clamp_ = std::make_unique<IndirectArgumentClamp>(get, device_, memory, limits,
+                                                                  std::move(allocate), std::move(families));
+        if (!indirect_clamp_->loaded()) {
+            indirect_clamp_.reset();
+            replay_.emit_indirect_clamp = {};
+            return;
+        }
+        replay_.emit_indirect_clamp = [this](VkCommandBuffer cb, const ClampedIndirect& job) {
+            indirect_clamp_->emit(cb, job);
+        };
+    }
     VkDevice device() const { return device_; }
 
     // Debug markers become labels from here on; call before any queue or list uses the context. Incomplete sets
@@ -1579,12 +1595,21 @@ public:
         hang_diag_ = std::make_unique<HangDiagnostics>(device_, fn, memory, enable_markers, device_fault);
         replay_.hang_mark_begin = [this](VkCommandBuffer cb, const char* op, const char* shader,
                                          std::uint64_t pipeline, std::uint32_t a, std::uint32_t b,
-                                         std::uint32_t c, std::uint32_t d) -> std::uint32_t {
-            return hang_diag_ ? hang_diag_->begin_op(cb, op, shader, pipeline, a, b, c, d) : 0;
+                                         std::uint32_t c, std::uint32_t d, const std::uint32_t* ud,
+                                         std::uint32_t ud_count,
+                                         const HangDiagnostics::ProgressCursor* cursor) -> std::uint32_t {
+            return hang_diag_ ? hang_diag_->begin_op(cb, op, shader, pipeline, a, b, c, d, ud, ud_count, cursor) : 0;
         };
         replay_.hang_mark_end = [this](VkCommandBuffer cb, std::uint32_t seq) {
             if (hang_diag_) hang_diag_->end_op(cb, seq);
         };
+    }
+
+    void set_hang_fault_entry_hook(void* context, HangDiagnostics::FaultEntryHook hook) {
+        if (hang_diag_) hang_diag_->set_fault_entry_hook(context, hook);
+    }
+    void set_hang_fault_address_hook(void* context, HangDiagnostics::FaultAddressHook hook) {
+        if (hang_diag_) hang_diag_->set_fault_address_hook(context, hook);
     }
 
     void mark_device_lost() noexcept {
@@ -1792,6 +1817,7 @@ private:
     std::unique_ptr<PredicateReducer> predicate_reducer_;
     std::unique_ptr<PredicatedBufferCopier> predicated_copier_;
     std::unique_ptr<IndirectDispatchCounter> counted_dispatch_;
+    std::unique_ptr<IndirectArgumentClamp> indirect_clamp_;
     std::unique_ptr<IndirectMeshPreparer> indirect_mesh_;
     std::uint32_t predicate_family_ = UINT32_MAX;
     std::uint32_t transfer_only_family_ = UINT32_MAX;
@@ -2354,6 +2380,7 @@ private:
         std::unique_ptr<PredicateReducer::Batch> batch;
         std::unique_ptr<PredicatedBufferCopier::Batch> copy_batch;
         std::unique_ptr<IndirectDispatchCounter::Batch> counted_batch;
+        std::unique_ptr<IndirectArgumentClamp::Batch> clamp_batch;
         std::unique_ptr<IndirectMeshPreparer::Batch> indirect_mesh_batch;
         if (captures) {
             if (kind_ == QueueKind::copy || !context_.predicate_reducer_ || family_ != context_.predicate_family_)
@@ -2431,6 +2458,15 @@ private:
             replay.emit_indirect_mesh_clear = [this](VkCommandBuffer cb, const IndirectMeshDispatch& job,
                                                      std::uint32_t index) {
                 context_.indirect_mesh_->emit_clear(cb, job, index);
+            };
+        }
+        if (kind_ != QueueKind::copy && context_.indirect_clamp_) {
+            replay.prepare_indirect_clamp = [this, &tracker_lock, &clamp_batch](
+                VkBuffer args, VkDeviceSize args_offset, VkBuffer count, VkDeviceSize count_offset,
+                std::uint32_t kind, std::uint32_t stride, std::uint32_t max_count, ClampedIndirect& out) {
+                if (!tracker_lock.owns_lock()) tracker_lock.lock();
+                if (!clamp_batch) clamp_batch = context_.indirect_clamp_->batch();
+                return clamp_batch->prepare(args, args_offset, count, count_offset, kind, stride, max_count, out);
             };
         }
         if (context_.depth24_ && !transfer_only) {
@@ -2727,13 +2763,21 @@ private:
                 return true;
             };
         }
+        HangDiagnostics::ProgressCursor hang_cursor{};
+        if (context_.hang_diag_) {
+            hang_cursor.submit_seq = context_.hang_diag_->allocate_submit_seq();
+            hang_cursor.list_count = static_cast<std::uint16_t>(std::min<std::size_t>(lists.size(), UINT16_MAX));
+            replay.hang_cursor = &hang_cursor;
+        }
         for (std::size_t i = 0; i < lists.size(); ++i) {
+            hang_cursor.list_index = static_cast<std::uint16_t>(i);
             const auto& list = prepared[i];
             emit(list, command_buffer, replay, &next_tracker, &open_labels);
             wrote_readback |= list.wrote_readback;
             readback_stages |= list.readback_src_stages;
             if (split_failed) break;
         }
+        replay.hang_cursor = nullptr;
         close_labels(command_buffer, replay, open_labels);
         // Only flush GPU writes to the host domain when this batch actually wrote to a readback buffer.
         if (wrote_readback) {
@@ -2809,6 +2853,7 @@ private:
             hold_slot.predicate = std::move(batch);
             hold_slot.predicated_copy = std::move(copy_batch);
             hold_slot.counted_dispatch = std::move(counted_batch);
+            hold_slot.indirect_clamp = std::move(clamp_batch);
             hold_slot.indirect_mesh = std::move(indirect_mesh_batch);
             queries.commit();
             hold_slot.segments = std::move(queries.retained);
@@ -3101,6 +3146,7 @@ private:
         std::vector<VkEvent> events;  // order_timestamp_copy's, reset and reused once the slot completes
         std::unique_ptr<PredicatedBufferCopier::Batch> predicated_copy;
         std::unique_ptr<IndirectDispatchCounter::Batch> counted_dispatch;
+        std::unique_ptr<IndirectArgumentClamp::Batch> indirect_clamp;
         std::unique_ptr<IndirectMeshPreparer::Batch> indirect_mesh;
         std::unique_ptr<PredicateReducer::Batch> predicate; // retained until this slot completes
         std::vector<KhrInstanceStage> khr_instances;  // KHR ARRAY_OF_POINTERS staging, same lifetime
@@ -3342,6 +3388,7 @@ private:
             reuse->predicate.reset();
             reuse->predicated_copy.reset();
             reuse->counted_dispatch.reset();
+            reuse->indirect_clamp.reset();
             reuse->indirect_mesh.reset();
             reuse->ticket = UINT64_MAX;  // in use until submitted
             return reuse;

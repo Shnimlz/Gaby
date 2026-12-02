@@ -17,6 +17,8 @@
 #include "d3d12_slot133_diag.h"
 #include "dxgi_com.h"
 #include "../src/arena_size.h"
+#include "../src/arena_allocation_history.h"
+#include "../src/vulkan_address_binding.h"
 #include "../src/gfx10_descriptors.h"
 #include "../src/depth24_fragment.h"
 #include "../src/rect_list_geometry.h"
@@ -1118,12 +1120,18 @@ struct DeviceState {
     void register_non_arena_gpu_va(std::uint64_t base, std::uint64_t size) {
         const std::uint64_t span = std::max<std::uint64_t>(size, 1);
         const std::uint64_t end = span > UINT64_MAX - base ? UINT64_MAX : base + span;
-        std::lock_guard lock(non_arena_gpu_va_mutex);
-        non_arena_gpu_vas[base] = end;
+        {
+            std::lock_guard lock(non_arena_gpu_va_mutex);
+            non_arena_gpu_vas[base] = end;
+        }
+        alloc_history.record_alloc(base, span, gabriela::ArenaAllocationHistory::Kind::non_arena_buffer, false);
     }
     void unregister_non_arena_gpu_va(std::uint64_t base) {
-        std::lock_guard lock(non_arena_gpu_va_mutex);
-        non_arena_gpu_vas.erase(base);
+        {
+            std::lock_guard lock(non_arena_gpu_va_mutex);
+            non_arena_gpu_vas.erase(base);
+        }
+        alloc_history.record_free_by_base(base, gabriela::ArenaAllocationHistory::Kind::non_arena_buffer, false);
     }
     bool is_valid_non_arena_gpu_va(std::uint64_t va) {
         std::lock_guard lock(non_arena_gpu_va_mutex);
@@ -1298,6 +1306,8 @@ struct DeviceState {
                      int(std::min<std::uint64_t>(size >> 10, INT_MAX)));
             return true;
         }
+        alloc_history.annotate(offset, gabriela::ArenaAllocationHistory::Kind::buffer, true,
+                               gabriela::ArenaAllocationHistory::Kind::title_window, start);
         auto* mapped = arena.mapped + offset;
         const auto* pages = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(start));
         ShadowPagesPtr tracker = make_shadow_pages(pages, mapped, std::size_t(size));
@@ -1347,6 +1357,8 @@ struct DeviceState {
         }
         if (span > title_window_cap - title_window_bytes ||
             !arena_allocate(span, kTitleWindowAlign, offset, arena_buffer)) return false;
+        alloc_history.annotate(offset, gabriela::ArenaAllocationHistory::Kind::buffer, true,
+                               gabriela::ArenaAllocationHistory::Kind::title_window, start);
 
         const auto* pages = reinterpret_cast<const std::uint8_t*>(start);
         // Existing shader aliases may already watch these pages.
@@ -1609,6 +1621,127 @@ struct DeviceState {
         scan_descriptor_range(table_va, end, "descriptor-table");
     }
 
+    static void hang_fault_entry_hook(void* context, const char* kind, const gabriela::HangDiagnostics::Entry& entry,
+                                      const gabriela::HangDiagnostics::FaultAddressRecord* fault_addrs,
+                                      std::size_t fault_addr_count) {
+        auto* state = static_cast<DeviceState*>(context);
+        if (!state || !state->arena.mapped || !state->arena.size) return;
+        struct FaultPage {
+            std::uint64_t off;
+            std::uint64_t mask;
+        };
+        std::vector<FaultPage> target_pages;
+        target_pages.reserve(fault_addr_count);
+        for (std::size_t i = 0; i < fault_addr_count; ++i) {
+            const auto& rec = fault_addrs[i];
+            if (state->arena.address && rec.address >= state->arena.address) {
+                const std::uint64_t p = rec.precision;
+                const std::uint64_t mask = (p >= 4096 && (p & (p - 1)) == 0) ? (p - 1) : 4095ull;
+                target_pages.push_back({rec.address - state->arena.address, mask});
+            }
+        }
+        const std::uint32_t ud_n =
+            std::min<std::uint32_t>(entry.user_data_count, std::uint32_t(entry.user_data.size()));
+        std::vector<std::uint32_t> seen_tables;
+        unsigned reported = 0;
+        constexpr unsigned kMaxFaultCandidateLogs = 16;
+        auto inspect_slot = [&](std::uint32_t sgpr, VkDeviceSize table_off, VkDeviceSize at, unsigned slot_idx,
+                                bool is_counter, const std::uint32_t* w) {
+            if (reported >= kMaxFaultCandidateLogs) return;
+            if ((w[3] >> 30) != 0 || !w[2]) return;
+            if (!is_plausible_buffer_vsharp(w[0], w[1], w[2], w[3])) return;
+            const std::uint64_t base = std::uint64_t(w[0]) | (std::uint64_t(w[1] & 0xFFFFu) << 32);
+            const std::uint32_t stride = (w[1] >> 16) & 0x3FFFu;
+            const std::uint64_t span = std::uint64_t(w[2]) * (stride ? stride : 1ull);
+            const std::uint64_t end = span <= UINT64_MAX - base ? base + span : UINT64_MAX;
+            const bool unreachable = !state->is_gpu_reachable_va(base);
+            bool overlaps_fault = false;
+            for (const FaultPage& fp : target_pages) {
+                const std::uint64_t page_lo = fp.off & ~fp.mask;
+                const std::uint64_t page_hi = fp.off | fp.mask;
+                if (base <= page_hi && end > page_lo) {
+                    overlaps_fault = true;
+                    break;
+                }
+            }
+            if (!unreachable && !overlaps_fault) return;
+            ++reported;
+            std::fprintf(stderr,
+                         "[rt] device-fault:   [%s seq=%u] candidate %s s%u+slot[%u] (@0x%llx, tbl=0x%llx) "
+                         "w=[%08x %08x %08x %08x] base=0x%llx span=0x%llx (%s)\n",
+                         kind ? kind : "?", entry.seq, is_counter ? "counter V#" : "V#", sgpr, slot_idx,
+                         static_cast<unsigned long long>(at), static_cast<unsigned long long>(table_off),
+                         w[0], w[1], w[2], w[3], static_cast<unsigned long long>(base),
+                         static_cast<unsigned long long>(span),
+                         unreachable && overlaps_fault ? "unresolved+fault_overlap"
+                         : unreachable                 ? "unresolved_va"
+                                                       : "fault_overlap");
+        };
+        for (std::uint32_t i = 0; i < ud_n && reported < kMaxFaultCandidateLogs; ++i) {
+            const std::uint32_t val = entry.user_data[i];
+            if (!val || std::find(seen_tables.begin(), seen_tables.end(), val) != seen_tables.end()) continue;
+            VkDeviceSize heap_begin = 0, heap_end = 0;
+            if (!state->find_cbv_heap(val, heap_begin, heap_end)) continue;
+            seen_tables.push_back(val);
+            const VkDeviceSize scan_end =
+                std::min<VkDeviceSize>(heap_end, VkDeviceSize(val) + VkDeviceSize(4096) * kDescriptorSize);
+            for (VkDeviceSize at = val, slot_idx = 0; at + 16 <= scan_end && reported < kMaxFaultCandidateLogs;
+                 at += kDescriptorSize, ++slot_idx) {
+                const auto* w = reinterpret_cast<const std::uint32_t*>(state->arena.mapped + at);
+                if (w[0] | w[1] | w[2] | w[3]) inspect_slot(i, val, at, unsigned(slot_idx), false, w);
+                if (at + kDescriptorSize <= scan_end && (w[4] | w[5] | w[6] | w[7]))
+                    inspect_slot(i, val, at + 16, unsigned(slot_idx), true, w + 4);
+            }
+        }
+        auto& aliases = gabriela::title_va_aliases();
+        for (std::uint32_t i = 0; i + 1 < ud_n && reported < kMaxFaultCandidateLogs; ++i) {
+            const std::uint64_t pair_va =
+                std::uint64_t(entry.user_data[i]) | (std::uint64_t(entry.user_data[i + 1]) << 32);
+            if (pair_va < state->arena.size || (pair_va >> 48) != 0 || state->is_gpu_reachable_va(pair_va)) continue;
+            std::uint64_t lo = 0, hi = 0;
+            const bool in_title = aliases.title_memory(pair_va, lo, hi);
+            bool matches_fault = false;
+            for (const FaultPage& fp : target_pages) {
+                if ((pair_va & ~fp.mask) == (fp.off & ~fp.mask)) {
+                    matches_fault = true;
+                    break;
+                }
+            }
+            if (!in_title && !matches_fault) continue;
+            ++reported;
+            std::fprintf(stderr,
+                         "[rt] device-fault:   [%s seq=%u] candidate root pair s[%u:%u]=0x%llx (%s)\n",
+                         kind ? kind : "?", entry.seq, i, i + 1, static_cast<unsigned long long>(pair_va),
+                         matches_fault ? "fault_page" : "title_memory");
+        }
+    }
+
+    static void hang_fault_address_hook(void* context,
+                                        const gabriela::HangDiagnostics::FaultAddressRecord* fault_addrs,
+                                        std::size_t fault_addr_count) {
+        auto* state = static_cast<DeviceState*>(context);
+        if (!state || !fault_addrs || !fault_addr_count) return;
+        for (std::size_t i = 0; i < fault_addr_count; ++i) {
+            const auto& rec = fault_addrs[i];
+            gabriela::address_binding::describe(rec.address, rec.precision);
+            const std::string hist =
+                state->alloc_history.report(rec.address, rec.precision, state->arena.address, state->arena.size);
+            if (!hist.empty()) {
+                std::fprintf(stderr, "[rt] device-fault: addr[%zu] allocation correlation:\n%s", i, hist.c_str());
+            }
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(rec.address)), &mbi,
+                             sizeof(mbi))) {
+                std::fprintf(stderr,
+                             "[rt] device-fault: addr[%zu] host VM: base=%p alloc=%p size=0x%zx state=0x%lx "
+                             "protect=0x%lx type=0x%lx\n",
+                             i, mbi.BaseAddress, mbi.AllocationBase, mbi.RegionSize,
+                             static_cast<unsigned long>(mbi.State), static_cast<unsigned long>(mbi.Protect),
+                             static_cast<unsigned long>(mbi.Type));
+            }
+        }
+    }
+
     // WriteToSubresource/ReadFromSubresource without host image copy: one staging copy at a time, submitted to
     // the device's VkQueue and waited for. Created on first use.
     std::mutex staging_mutex;
@@ -1682,37 +1815,55 @@ struct DeviceState {
     // What an arena range holds, for the high-water report (D3D-55).
     enum ArenaUse { arena_buffer, arena_descriptor_heap, arena_shader, arena_heap };
     static constexpr const char* kArenaUseNames[4] = {"buffer", "descriptor heap", "shader", "heap"};
+    gabriela::ArenaAllocationHistory alloc_history;
+
+    static constexpr gabriela::ArenaAllocationHistory::Kind alloc_history_kind(ArenaUse use) noexcept {
+        switch (use) {
+        case arena_buffer: return gabriela::ArenaAllocationHistory::Kind::buffer;
+        case arena_descriptor_heap: return gabriela::ArenaAllocationHistory::Kind::descriptor_heap;
+        case arena_shader: return gabriela::ArenaAllocationHistory::Kind::shader;
+        case arena_heap: return gabriela::ArenaAllocationHistory::Kind::heap;
+        default: return gabriela::ArenaAllocationHistory::Kind::buffer;
+        }
+    }
 
     // A zero-size range is refused: it would share its offset with the next range, and its release would collide
     // with that range's free entry. The fit test cannot wrap: free blocks lie inside the arena (below 4 GiB).
     bool arena_allocate(VkDeviceSize bytes, VkDeviceSize alignment, VkDeviceSize& out, ArenaUse use) {
         if (!bytes || bytes > arena.size) return false;
-        std::lock_guard lock(arena.mutex);
-        for (auto it = arena.free.begin(); it != arena.free.end(); ++it) {
-            const VkDeviceSize start = (it->first + alignment - 1) / alignment * alignment;
-            const VkDeviceSize end = it->first + it->second;
-            if (start >= end || bytes > end - start) continue;
-            const VkDeviceSize block = it->first;
-            arena.free.erase(it);
-            if (start > block) arena.free[block] = start - block;
-            if (start + bytes < end) arena.free[start + bytes] = end - (start + bytes);
-            out = start;
-            ++arena.allocations;
-            arena.in_use += bytes;
-            arena.peak_in_use = std::max(arena.peak_in_use, arena.in_use);
-            arena.peak_end = std::max(arena.peak_end, start + bytes);
-            arena.use_in_use[use] += bytes;
-            arena.use_peak[use] = std::max(arena.use_peak[use], arena.use_in_use[use]);
-            if (arena.log)
-                std::fprintf(stderr, "[rt] d3d12: arena %s VA 0x%llx + 0x%llx\n", kArenaUseNames[use],
-                             (unsigned long long)start, (unsigned long long)bytes);
-            return true;
+        bool ok = false;
+        {
+            std::lock_guard lock(arena.mutex);
+            for (auto it = arena.free.begin(); it != arena.free.end(); ++it) {
+                const VkDeviceSize start = (it->first + alignment - 1) / alignment * alignment;
+                const VkDeviceSize end = it->first + it->second;
+                if (start >= end || bytes > end - start) continue;
+                const VkDeviceSize block = it->first;
+                arena.free.erase(it);
+                if (start > block) arena.free[block] = start - block;
+                if (start + bytes < end) arena.free[start + bytes] = end - (start + bytes);
+                out = start;
+                ++arena.allocations;
+                arena.in_use += bytes;
+                arena.peak_in_use = std::max(arena.peak_in_use, arena.in_use);
+                arena.peak_end = std::max(arena.peak_end, start + bytes);
+                arena.use_in_use[use] += bytes;
+                arena.use_peak[use] = std::max(arena.use_peak[use], arena.use_in_use[use]);
+                if (arena.log)
+                    std::fprintf(stderr, "[rt] d3d12: arena %s VA 0x%llx + 0x%llx\n", kArenaUseNames[use],
+                                 (unsigned long long)start, (unsigned long long)bytes);
+                ok = true;
+                break;
+            }
+            if (!ok) {
+                ++arena.failures;
+                if (arena.log)
+                    std::fprintf(stderr, "[rt] d3d12: arena %s: no room for 0x%llx bytes\n", kArenaUseNames[use],
+                                 (unsigned long long)bytes);
+            }
         }
-        ++arena.failures;
-        if (arena.log)
-            std::fprintf(stderr, "[rt] d3d12: arena %s: no room for 0x%llx bytes\n", kArenaUseNames[use],
-                         (unsigned long long)bytes);
-        return false;
+        if (ok) alloc_history.record_alloc(out, bytes, alloc_history_kind(use), true);
+        return ok;
     }
 
     // A console VA outside the arena (an upload or readback buffer: its device address minus heap_base).
@@ -1739,6 +1890,7 @@ struct DeviceState {
 
     void arena_release(VkDeviceSize offset, VkDeviceSize bytes, ArenaUse use) {
         if (!bytes) return;
+        alloc_history.record_free(offset, bytes, alloc_history_kind(use), true);
         std::lock_guard lock(arena.mutex);
         arena.in_use -= bytes;
         arena.use_in_use[use] -= bytes;
@@ -2831,6 +2983,10 @@ public:
             memory_ = VK_NULL_HANDLE;
         }
         if (in_arena_) device_.arena_release(arena_offset_, desc_.Width, DeviceState::arena_buffer);
+        if (placed_ && va_ && va_ < device_.arena.size && desc_.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            device_.alloc_history.record_free(va_, desc_.Width, gabriela::ArenaAllocationHistory::Kind::placed_buffer,
+                                              true);
+        }
         if (pooled_image_)
             device_.context->defer_destroy(gabriela::DeferredDeletionQueue::Kind::pooled_title_image,
                                            pooled_image_.release());
@@ -3337,6 +3493,8 @@ public:
                                  (heap_.Type == D3D12_HEAP_TYPE_CUSTOM &&
                                   heap_.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK));
         device_.context->add_resource(id(), binding);
+        device_.alloc_history.record_alloc(va_, desc_.Width, gabriela::ArenaAllocationHistory::Kind::placed_buffer,
+                                           true);
         return S_OK;
     }
 
@@ -6730,6 +6888,8 @@ struct OwnedRuntime {
     VkInstance instance = VK_NULL_HANDLE;
 };
 
+std::atomic<DeviceState*> g_mirror_state{nullptr};
+
 class Device final
     : public Object<Device, ID3D12Device11Stubs, ID3D12Object, ID3D12Device, ID3D12Device1, ID3D12Device2,
                     ID3D12Device3, ID3D12Device4, ID3D12Device5, ID3D12Device6, ID3D12Device7, ID3D12Device8,
@@ -6850,19 +7010,23 @@ public:
             state_.refresh_shadows();
             return prepare_mapped_uploads(lists, prefix);
         });
-        static DeviceState* s_mirror_state = nullptr;
-        s_mirror_state = &state_;
+        g_mirror_state.store(&state_, std::memory_order_release);
         rt::d3d12_xs::set_descriptor_heap_mirror_hook([](const void* custom_src, void* real_dst, std::size_t size) {
-            if (!s_mirror_state || !custom_src || !real_dst || !size) return;
+            DeviceState* mirror_state = g_mirror_state.load(std::memory_order_acquire);
+            if (!mirror_state || !custom_src || !real_dst || !size) return;
             ShadowPagesPtr tracker = make_shadow_pages(static_cast<const std::uint8_t*>(custom_src),
                                                        static_cast<std::uint8_t*>(real_dst), size);
             tracker->refresh();
             std::vector<DeviceState::DescriptorShadowBatch> initial;
             DeviceState::DescriptorShadowBatch batch;
-            std::lock_guard refresh_lock(s_mirror_state->descriptor_refresh_mutex);
-            if (s_mirror_state->make_shadow_batch(tracker.get(), batch)) initial.push_back(std::move(batch));
-            s_mirror_state->add_descriptor_shadow(std::move(tracker));
-            if (!initial.empty()) s_mirror_state->scan_shadow_batches(initial);
+            std::lock_guard refresh_lock(mirror_state->descriptor_refresh_mutex);
+            if (mirror_state->make_shadow_batch(tracker.get(), batch)) initial.push_back(std::move(batch));
+            mirror_state->add_descriptor_shadow(std::move(tracker));
+            if (!initial.empty()) mirror_state->scan_shadow_batches(initial);
+        });
+        rt::d3d12_xs::set_descriptor_heap_sync_hook([] {
+            if (DeviceState* mirror_state = g_mirror_state.load(std::memory_order_acquire))
+                mirror_state->refresh_descriptor_shadows();
         });
         state_.context->set_title_buffer_fallback(
             [this](std::uint64_t va, std::uint64_t& size, VkBuffer& buffer, VkDeviceSize& offset, bool input) {
@@ -6942,6 +7106,12 @@ public:
                 VkPhysicalDeviceProperties props{};
                 get_props(info.physical, &props);
                 state_.context->configure_counted_dispatch(get_device, state_.memory, props.limits);
+                state_.context->configure_indirect_clamp(
+                    get_device, state_.memory, props.limits,
+                    [this](const VkMemoryRequirements& req) {
+                        return state_.allocate(req, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, nullptr, true);
+                    },
+                    state_.families);
             }
         }
         // The copies of a D24 texture stored as D32 convert on the GPU (vulkan_depth24.h), and so do the copies of
@@ -6996,6 +7166,8 @@ public:
                 state_.context->set_occlusion_resolve_memory(state_.memory);
         }
         state_.context->configure_hang_diag(state_.memory, state_.info.buffer_marker, state_.info.device_fault);
+        state_.context->set_hang_fault_entry_hook(&state_, &DeviceState::hang_fault_entry_hook);
+        state_.context->set_hang_fault_address_hook(&state_, &DeviceState::hang_fault_address_hook);
 
         if (info.debug_utils) {
             gabriela::DebugLabelFunctions labels;
@@ -7263,6 +7435,11 @@ public:
     }
 
     ~Device() override {
+        DeviceState* expected = &state_;
+        if (g_mirror_state.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
+            rt::d3d12_xs::set_descriptor_heap_sync_hook(nullptr);
+            rt::d3d12_xs::set_descriptor_heap_mirror_hook(nullptr);
+        }
         gabriela::title_va_aliases().clear_hooks(&state_);
         {
             std::lock_guard lock(state_.title_window_mutex);
@@ -7271,6 +7448,8 @@ public:
             state_.title_windows.clear();
         }
         if (state_.context) {
+            state_.context->set_hang_fault_entry_hook(nullptr, nullptr);
+            state_.context->set_hang_fault_address_hook(nullptr, nullptr);
             {
                 std::lock_guard lock(state_.context->submit_mutex());
                 state_.context->vk.vkDeviceWaitIdle(state_.info.device);
@@ -7301,7 +7480,10 @@ public:
             state_.context->vk.vkDestroyPipelineCache(state_.info.device, state_.pipeline_cache_handle, nullptr);
         state_.context.reset();
         if (owned_.device) owned_.destroy_device(owned_.device, nullptr);
-        if (owned_.instance) owned_.destroy_instance(owned_.instance, nullptr);
+        if (owned_.instance) {
+            gabriela::address_binding::uninstall_messenger(owned_.instance);
+            owned_.destroy_instance(owned_.instance, nullptr);
+        }
     }
 
     bool ok() const { return state_.context && state_.context->loaded(); }
@@ -8326,6 +8508,19 @@ public:
         }
     }
 
+    void sanitize_copied_cbv_descriptors(const void* dst_ptr, UINT count) {
+        if (!dst_ptr || !count || !state_.arena.mapped) return;
+        const auto* dst_bytes = static_cast<const std::uint8_t*>(dst_ptr);
+        if (dst_bytes < state_.arena.mapped || dst_bytes >= state_.arena.mapped + state_.arena.size) return;
+        const VkDeviceSize offset = VkDeviceSize(dst_bytes - state_.arena.mapped);
+        VkDeviceSize heap_begin = 0, heap_end = 0;
+        if (!state_.find_cbv_heap(offset, heap_begin, heap_end)) return;
+        const VkDeviceSize byte_span = VkDeviceSize(count) * kDescriptorSize;
+        const VkDeviceSize end_off = byte_span <= heap_end - offset ? offset + byte_span : heap_end;
+        const bool mirrored = state_.is_heap_covered_by_descriptor_shadow(heap_begin, heap_end);
+        state_.scan_descriptor_range(offset, end_off, "copy-descriptors", mirrored ? dst_bytes : nullptr);
+    }
+
     // A descriptor is its slot's bytes (a TargetView in RTV and DSV heaps, otherwise what the shader loads), so a
     // copy is a byte copy. D3D12 walks the destination and source ranges together, one descriptor at a time; a
     // null size array means every range holds one descriptor. Whichever side runs out first ends the copy.
@@ -8336,8 +8531,13 @@ public:
         if (!destinations || !sources) return;
         const std::size_t slot = descriptor_slot_size(type);
         UINT d = 0, s = 0, d_at = 0, s_at = 0;  // the range on each side, and the position in it
+        auto flush_dst = [&](UINT range_idx, UINT elem_count) {
+            if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && elem_count && destinations[range_idx].ptr)
+                sanitize_copied_cbv_descriptors(reinterpret_cast<const void*>(destinations[range_idx].ptr), elem_count);
+        };
         while (d < destination_ranges && s < source_ranges) {
             if (d_at >= (destination_sizes ? destination_sizes[d] : 1) || !destinations[d].ptr) {
+                flush_dst(d, d_at);
                 ++d;
                 d_at = 0;
             } else if (s_at >= (source_sizes ? source_sizes[s] : 1) || !sources[s].ptr) {
@@ -8348,6 +8548,7 @@ public:
                              reinterpret_cast<const std::uint8_t*>(sources[s].ptr) + std::size_t(s_at++) * slot, slot);
             }
         }
+        if (d < destination_ranges) flush_dst(d, d_at);
     }
 
     void STDMETHODCALLTYPE CopyDescriptorsSimple(UINT count, D3D12_CPU_DESCRIPTOR_HANDLE destination,
@@ -8356,6 +8557,8 @@ public:
         if (!destination.ptr || !source.ptr) return;
         std::memmove(reinterpret_cast<void*>(destination.ptr), reinterpret_cast<const void*>(source.ptr),
                      std::size_t(count) * descriptor_slot_size(type));
+        if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            sanitize_copied_cbv_descriptors(reinterpret_cast<const void*>(destination.ptr), count);
     }
 
     // A constant-buffer view is a 16-byte GFX10 raw buffer V# in the first half of the slot (zeros in the rest).
@@ -11691,9 +11894,11 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
         std::fprintf(stderr, "[rt] d3d12: vkCreateInstance (Vulkan 1.3) failed\n");
         return E_FAIL;
     }
+    if (has_debug_utils) gabriela::address_binding::install_messenger(owned.instance, get);
     owned.destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(get(owned.instance, "vkDestroyInstance"));
     const auto fail = [&](const char* why) {
         std::fprintf(stderr, "[rt] d3d12: %s\n", why);
+        gabriela::address_binding::uninstall_messenger(owned.instance);
         owned.destroy_instance(owned.instance, nullptr);
         return E_FAIL;
     };
@@ -12292,6 +12497,10 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     if (info.host_pointer_alignment) device_extensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     if (info.buffer_marker) device_extensions.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
     if (info.device_fault) device_extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+    if (info.device_fault) {
+        gabriela::address_binding::enable_device(owned.instance, info.physical, vkGetPhysicalDeviceFeatures2,
+                                                 extensions, device_extensions, device_info);
+    }
     device_info.enabledExtensionCount = std::uint32_t(device_extensions.size());
     device_info.ppEnabledExtensionNames = device_extensions.empty() ? nullptr : device_extensions.data();
     if (vkCreateDevice(info.physical, &device_info, nullptr, &owned.device) != VK_SUCCESS)

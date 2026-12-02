@@ -39,7 +39,9 @@
 #include "vulkan_predicate.h"
 #include "vulkan_predicated_copy.h"
 #include "vulkan_indirect_dispatch_count.h"
+#include "vulkan_indirect_clamp.h"
 #include "vulkan_indirect_mesh.h"
+#include "vulkan_hang_diag.h"
 
 #include <algorithm>
 #include <array>
@@ -928,6 +930,10 @@ struct ReplayFunctions {
     std::function<bool(VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, std::uint32_t, std::uint32_t,
                        CountedDispatch&)> prepare_counted_dispatch;
     std::function<void(VkCommandBuffer, const CountedDispatch&)> emit_counted_dispatch;
+    std::function<bool(VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, std::uint32_t, std::uint32_t, std::uint32_t,
+                       ClampedIndirect&)> prepare_indirect_clamp;
+    std::function<void(VkCommandBuffer, const ClampedIndirect&)> emit_indirect_clamp;
+    bool require_indirect_clamp = false;
     std::function<bool(VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, VkDeviceSize,
                        std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
                        IndirectMeshDispatch&)> prepare_indirect_mesh;
@@ -981,9 +987,12 @@ struct ReplayFunctions {
     std::function<QueryPool*(QueryHeapId)> query_pool;
     // Optional GPU hang markers (VK_AMD_buffer_marker) and submission chunk splitting (GABRIELA_SUBMIT_CHUNK).
     std::function<std::uint32_t(VkCommandBuffer, const char* op, const char* shader, std::uint64_t pipeline,
-                                std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32_t d)>
+                                std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32_t d,
+                                const std::uint32_t* user_data, std::uint32_t user_data_count,
+                                const HangDiagnostics::ProgressCursor* cursor)>
         hang_mark_begin;
     std::function<void(VkCommandBuffer, std::uint32_t seq)> hang_mark_end;
+    HangDiagnostics::ProgressCursor* hang_cursor = nullptr;
     std::function<bool(VkCommandBuffer&)> maybe_split_submit;
     bool separate_depth_stencil_layouts = false;  // must match the LayoutTracker, if one is used
 };
@@ -1027,6 +1036,7 @@ struct Prepared {
     PredicateCapture predicate;
     std::vector<PredicatedCopyDispatch> predicated_copy;
     CountedDispatch counted_dispatch;
+    ClampedIndirect indirect_clamp;
     IndirectMeshDispatch indirect_mesh;
     ResourceBinding binding;
     VkImageSubresourceRange range{};  // the barrier range, or the cleared view (cleared aspects only)
@@ -2507,7 +2517,7 @@ inline void plan_statistics_segments(PreparedList& out) {
     for (std::size_t i = 0; i < out.commands.size(); ++i) {
         auto& p = out.commands[i];
         if (begin && (p.predicate.scratch || !p.predicated_copy.empty() || p.has_depth24 ||
-                      p.counted_dispatch.indirect)) {
+                      p.counted_dispatch.indirect || p.indirect_clamp.buffer || p.indirect_mesh.prepared)) {
             inner.push_back({&p.statistics_end, &p.statistics_begin, -1});
             splits = true;
         }
@@ -2594,7 +2604,8 @@ inline ReplayResult plan_overlapping_statistics_segments(PreparedList& out) {
             // A helper dispatch while a query runs would be counted into it (D3D-162): close the shared physical
             // segment before it and open a new one after, the way resolves do.
             if (!active.empty() && (p.predicate.scratch || !p.predicated_copy.empty() || p.has_depth24 ||
-                                    p.counted_dispatch.indirect)) {
+                                    p.counted_dispatch.indirect || p.indirect_clamp.buffer ||
+                                    p.indirect_mesh.prepared)) {
                 p.statistics_end = current;
                 current = open();
                 p.statistics_begin = current;
@@ -2739,6 +2750,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
     out.indirect_mesh_scratch_offset = 0;
     out.indirect_mesh_scratch_bytes = 0;
     out.indirect_mesh_scratch_address = 0;
+    VkDeviceAddress indirect_list_budget = 0;
 
     for (std::size_t i = 0; i < commands.size(); ++i) {
         const auto& command = commands[i];
@@ -3207,24 +3219,6 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 if (!detail::indirect_range(*cnt, ind->count_offset, sizeof(std::uint32_t)))
                     return ReplayResult::invalid_indirect_arguments;
                 p.source = *cnt;
-                if (ind->kind == IndirectKind::dispatch) {
-                    // Vulkan lacks vkCmdDispatchIndirectCount. Copy the GPU-visible commands to private scratch
-                    // and replace commands past min(count, max_count) with zero-group dispatches.
-                    if (!ind->pipeline || !vk.dispatch_indirect || !vk.prepare_counted_dispatch ||
-                        !vk.emit_counted_dispatch || (statistics_active && !statistics_helpers) ||
-                        !vk.prepare_counted_dispatch(p.binding.buffer, p.binding.buffer_offset + ind->argument_offset,
-                                                     p.source.buffer, p.source.buffer_offset + ind->count_offset,
-                                                     ind->stride, ind->max_count, p.counted_dispatch))
-                        return ReplayResult::unsupported;
-                } else if ((ind->kind == IndirectKind::draw && !vk.draw_indirect_count) ||
-                           (ind->kind == IndirectKind::draw_indexed && !vk.draw_indexed_indirect_count)) {
-                    return ReplayResult::unsupported;
-                }
-            } else {
-                if ((ind->kind == IndirectKind::draw && !vk.draw_indirect) ||
-                    (ind->kind == IndirectKind::draw_indexed && !vk.draw_indexed_indirect) ||
-                    (ind->kind == IndirectKind::dispatch && !vk.dispatch_indirect))
-                    return ReplayResult::unsupported;
             }
             if (ind->kind == IndirectKind::dispatch && ind->pipeline) {  // the pipeline and root arguments it was recorded
                 if (!vk.bind_pipeline || !vk.push_constants || !vk.compute_pipeline) return ReplayResult::unsupported;
@@ -3235,6 +3229,50 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 if (pipeline->bindless_set && !vk.bind_descriptor_sets) return ReplayResult::unsupported;
                 p.pipeline = *pipeline;
                 p.pipeline.pipeline = vk_pipe;
+            }
+            if (ind->kind == IndirectKind::draw || ind->kind == IndirectKind::draw_indexed ||
+                ind->kind == IndirectKind::dispatch) {
+                const bool clamp_command_available =
+                    ind->kind == IndirectKind::dispatch
+                        ? vk.dispatch_indirect != nullptr
+                        : ind->kind == IndirectKind::draw
+                              ? (ind->count_buffer ? vk.draw_indirect_count != nullptr : vk.draw_indirect != nullptr)
+                              : (ind->count_buffer ? vk.draw_indexed_indirect_count != nullptr
+                                                   : vk.draw_indexed_indirect != nullptr);
+                const bool clamped =
+                    ind->max_count > 0 && indirect_clamp_enabled() && vk.prepare_indirect_clamp &&
+                    vk.emit_indirect_clamp && clamp_command_available && !(statistics_active && !statistics_helpers) &&
+                    vk.prepare_indirect_clamp(p.binding.buffer, p.binding.buffer_offset + ind->argument_offset,
+                                              ind->count_buffer ? p.source.buffer : VK_NULL_HANDLE,
+                                              ind->count_buffer ? p.source.buffer_offset + ind->count_offset : 0,
+                                              static_cast<std::uint32_t>(ind->kind), ind->stride, ind->max_count,
+                                              p.indirect_clamp);
+                if (clamped) p.indirect_clamp.share_list_budget(indirect_list_budget);
+                if (!clamped && vk.require_indirect_clamp) return ReplayResult::unsupported;
+                if (!clamped) {
+                    if (ind->count_buffer) {
+                        if (ind->kind == IndirectKind::dispatch) {
+                            // Vulkan lacks vkCmdDispatchIndirectCount. Copy the GPU-visible commands to private scratch
+                            // and replace commands past min(count, max_count) with zero-group dispatches.
+                            if (!ind->pipeline || !vk.dispatch_indirect || !vk.prepare_counted_dispatch ||
+                                !vk.emit_counted_dispatch || (statistics_active && !statistics_helpers) ||
+                                !vk.prepare_counted_dispatch(
+                                    p.binding.buffer, p.binding.buffer_offset + ind->argument_offset,
+                                    p.source.buffer, p.source.buffer_offset + ind->count_offset, ind->stride,
+                                    ind->max_count, p.counted_dispatch))
+                                return ReplayResult::unsupported;
+                        } else if ((ind->kind == IndirectKind::draw && !vk.draw_indirect_count) ||
+                                   (ind->kind == IndirectKind::draw_indexed && !vk.draw_indexed_indirect_count)) {
+                            return ReplayResult::unsupported;
+                        }
+                    } else if ((ind->kind == IndirectKind::draw && !vk.draw_indirect) ||
+                               (ind->kind == IndirectKind::draw_indexed && !vk.draw_indexed_indirect) ||
+                               (ind->kind == IndirectKind::dispatch && !vk.dispatch_indirect)) {
+                        return ReplayResult::unsupported;
+                    }
+                }
+            } else {
+                return ReplayResult::unsupported;
             }
         } else if (const auto* build = std::get_if<BuildAccelerationStructure>(&command)) {
             p.khr_instances = 0;
@@ -3324,9 +3362,12 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 const std::uint64_t slot_bytes = gp->mesh_compute_slot_bytes;
                 const std::uint32_t max_prims = gp->mesh_compute_max_primitives;
                 const VkDeviceSize max_storage = std::max<VkDeviceSize>(4u << 20, vk.max_indirect_mesh_storage);
+                const VkDeviceSize target_storage = std::min(max_storage, indirect_mesh_storage_bytes(128u << 20));
                 if (!out.indirect_mesh_scratch_buffer || slot_bytes > out.indirect_mesh_scratch_bytes) {
                     out.indirect_mesh_scratch_buffer = VK_NULL_HANDLE;
-                    const VkDeviceSize candidates[3] = {
+                    const VkDeviceSize candidates[5] = {
+                        target_storage,
+                        std::min<VkDeviceSize>(128u << 20, max_storage),
                         std::min<VkDeviceSize>(64u << 20, max_storage),
                         std::min<VkDeviceSize>(16u << 20, max_storage),
                         std::min<VkDeviceSize>(4u << 20, max_storage),
@@ -3370,6 +3411,24 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 prepared_draw.mesh_output_offset = out.indirect_mesh_scratch_offset;
                 prepared_draw.mesh_output_bytes = out.indirect_mesh_scratch_bytes;
                 prepared_draw.mesh_output_address = out.indirect_mesh_scratch_address;
+            } else if (const auto& ind = draw->indirect;
+                       ind && !draw->mesh &&
+                       (ind->kind == IndirectKind::draw || ind->kind == IndirectKind::draw_indexed)) {
+                const std::uint32_t clamp_kind = draw->indexed ? kIndirectClampDrawIndexed : kIndirectClampDraw;
+                const bool clamp_command_available =
+                    draw->indexed ? (ind->count_buffer ? vk.draw_indexed_indirect_count != nullptr
+                                                       : vk.draw_indexed_indirect != nullptr)
+                                  : (ind->count_buffer ? vk.draw_indirect_count != nullptr
+                                                       : vk.draw_indirect != nullptr);
+                const bool clamped =
+                    ind->max_count > 0 && indirect_clamp_enabled() && vk.prepare_indirect_clamp &&
+                    vk.emit_indirect_clamp && clamp_command_available && !(statistics_active && !statistics_helpers) &&
+                    vk.prepare_indirect_clamp(p.binding.buffer, p.binding.buffer_offset + ind->argument_offset,
+                                              ind->count_buffer ? p.source.buffer : VK_NULL_HANDLE,
+                                              ind->count_buffer ? p.source.buffer_offset + ind->count_offset : 0,
+                                              clamp_kind, ind->stride, ind->max_count, p.indirect_clamp);
+                if (clamped) p.indirect_clamp.share_list_budget(indirect_list_budget);
+                if (!clamped && vk.require_indirect_clamp) return ReplayResult::unsupported;
             }
         }
     }
@@ -3559,8 +3618,12 @@ struct HangScope {
     std::uint32_t seq = 0;
     HangScope(const ReplayFunctions& v, VkCommandBuffer& c, const char* op, const char* shader,
               std::uint64_t pipeline, std::uint32_t a = 0, std::uint32_t b = 0,
-              std::uint32_t c0 = 0, std::uint32_t d = 0)
-        : vk(v), cb(c), seq(v.hang_mark_begin ? v.hang_mark_begin(c, op, shader, pipeline, a, b, c0, d) : 0) {}
+              std::uint32_t c0 = 0, std::uint32_t d = 0,
+              const std::uint32_t* user_data = nullptr, std::uint32_t user_data_count = 0)
+        : vk(v), cb(c),
+          seq(v.hang_mark_begin
+                  ? v.hang_mark_begin(c, op, shader, pipeline, a, b, c0, d, user_data, user_data_count, v.hang_cursor)
+                  : 0) {}
     ~HangScope() {
         if (seq && vk.hang_mark_end) vk.hang_mark_end(cb, seq);
     }
@@ -3682,6 +3745,10 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
     };
 
     for (std::size_t i = 0; i < commands.size(); ++i) {
+        if (vk.hang_cursor) {
+            vk.hang_cursor->cmd_index = static_cast<std::uint32_t>(i);
+            vk.hang_cursor->cmd_count = static_cast<std::uint32_t>(commands.size());
+        }
         const auto& command = commands[i];
         const auto& p = prepared.commands[i];
         if (next_query < prepared.queries.size() && prepared.queries[next_query].command == i) {
@@ -3706,7 +3773,8 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
         };
         // A draw of the other kind inside a statistics query starts a segment in its pool (D3D-291), before the
         // draw's own rendering scope begins.
-        if (std::holds_alternative<Draw>(command) || std::holds_alternative<ExecuteIndirect>(command)) {
+        if (!p.indirect_clamp.buffer && !p.counted_dispatch.indirect && !p.indirect_mesh.prepared &&
+            (std::holds_alternative<Draw>(command) || std::holds_alternative<ExecuteIndirect>(command))) {
             end_statistics();
             begin_statistics();
         }
@@ -3840,6 +3908,9 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             if (tracker) tracker->set(id, range, new_layout);
         } else if (const auto* color_clear = std::get_if<ClearRenderTarget>(&command)) {
             if (p.skip) continue;
+            const detail::HangScope hang_scope(vk, command_buffer, "clear_rtv", "", id, color_clear->target.mip,
+                                               color_clear->target.first_layer, color_clear->target.layer_count,
+                                               std::uint32_t(p.rects.size()));
             const VulkanAccess state = vulkan_access(d3d12_state::render_target, false);
             auto pieces = detail::current(tracker, id, p.range, image_layout(p.binding, state.layout));
             detail::initialize(vk, command_buffer, p.binding, id, pieces, image_layout(p.binding, state.layout), tracker);
@@ -3873,6 +3944,9 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             });
         } else if (const auto* depth_clear = std::get_if<ClearDepthStencil>(&command)) {
             if (p.skip) continue;
+            const detail::HangScope hang_scope(vk, command_buffer, "clear_dsv", "", id, depth_clear->target.mip,
+                                               depth_clear->target.first_layer, depth_clear->target.layer_count,
+                                               std::uint32_t(p.rects.size()));
             // With separate layouts only the cleared planes move; otherwise both do.
             const auto range = detail::planes_for_layout(p.binding, p.range, separate);
             const VulkanAccess state = vulkan_access(d3d12_state::depth_write, false);
@@ -3912,6 +3986,10 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             });
         } else if (const auto* uav = std::get_if<ClearUnorderedAccess>(&command)) {
             if (p.skip) continue;
+            const detail::HangScope hang_scope(
+                vk, command_buffer, uav->view.buffer ? "clear_uav_buf" : "clear_uav_img", "", id, uav->view.mip,
+                uav->view.first_layer, uav->view.layer_count,
+                uav->view.buffer ? std::uint32_t(p.fills.size()) : std::uint32_t(p.rects.size()));
             // The UAV state, widened to transfers: a later barrier from SYNC_CLEAR_UNORDERED_ACCESS_VIEW names the
             // clear stage, which is a transfer stage in the legacy masks.
             VulkanAccess state = vulkan_access(d3d12_state::unordered_access, false);
@@ -3965,6 +4043,13 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
         } else if (std::holds_alternative<CopyBuffer>(command) || std::holds_alternative<CopyTexture>(command) ||
                    std::holds_alternative<CopyResource>(command)) {
             const auto [dst_id, src_id] = copy_ids(command);
+            const char* const copy_op = std::holds_alternative<CopyBuffer>(command)
+                                            ? "copy_buffer"
+                                            : (std::holds_alternative<CopyTexture>(command) ? "copy_texture"
+                                                                                           : "copy_resource");
+            const detail::HangScope hang_scope(vk, command_buffer, copy_op, "", dst_id, std::uint32_t(src_id),
+                                               std::uint32_t(src_id >> 32), p.has_depth24 ? 1u : 0u,
+                                               p.staged ? 1u : 0u);
             if (!p.predicated_copy.empty()) {
                 end_statistics();
                 vk.emit_predicated_copy(command_buffer, p.predicated_copy);
@@ -4089,6 +4174,9 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
         } else if (std::holds_alternative<ResolveSubresource>(command)) {
             // resolve_source and resolve_dest are the transfer layouts, as copy_source and copy_dest are.
             const auto [dst_id, src_id] = copy_ids(command);
+            const detail::HangScope hang_scope(vk, command_buffer, "resolve_subresource", "", dst_id,
+                                               std::uint32_t(src_id), std::uint32_t(src_id >> 32),
+                                               std::uint32_t(p.resolve_mode), p.staged ? 1u : 0u);
             if (p.resolve_mode != VK_RESOLVE_MODE_NONE) {
                 // A rendering scope of its own, with no draws: the source plane as the attachment, the destination
                 // as its resolve target. Both go to the attachment layout and back. Resolves run in the colour
@@ -4226,6 +4314,9 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
         } else if (std::holds_alternative<CopyMemory>(command)) {
             if (p.memory_copies.empty()) continue;
+            const detail::HangScope hang_scope(vk, command_buffer, "copy_memory", "",
+                                               detail::diag_handle_u64(p.staged),
+                                               std::uint32_t(p.memory_copies.size()), p.staged ? 1u : 0u, 0, 0);
             if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
             constexpr auto transfer_access = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
             detail::memory_barrier(vk, command_buffer, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -4253,6 +4344,9 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                                    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
             if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
         } else if (std::holds_alternative<AtomicCopyBuffer>(command)) {
+            const detail::HangScope hang_scope(vk, command_buffer, "atomic_copy_buffer", "",
+                                               detail::diag_handle_u64(p.binding.buffer),
+                                               std::uint32_t(p.buffer_copies.size()), 0, 0, 0);
             // Every earlier write, to the dependent resources among others, finishes and is visible before the copy.
             // Vulkan promises no atomicity for a transfer; that a naturally aligned 4- or 8-byte copy is one write
             // is an assumption about the hardware (docs/d3d12_vulkan.md, section 4.2).
@@ -4261,33 +4355,62 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                                    VK_PIPELINE_STAGE_TRANSFER_BIT);
             vk.copy_buffer(command_buffer, p.source.buffer, p.binding.buffer, 1, p.buffer_copies.data());
         } else if (const auto* ind = std::get_if<ExecuteIndirect>(&command)) {
-            const VkDeviceSize arguments = p.binding.buffer_offset + ind->argument_offset;
+            const bool clamped = p.indirect_clamp.buffer != VK_NULL_HANDLE;
+            if (clamped) {
+                end_statistics();
+                if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
+                vk.emit_indirect_clamp(command_buffer, p.indirect_clamp);
+                if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
+                begin_statistics();
+            }
+            const bool counted_dispatch = !clamped && p.counted_dispatch.indirect;
+            const VkBuffer indirect_buffer = clamped          ? p.indirect_clamp.buffer
+                                             : counted_dispatch ? p.counted_dispatch.indirect
+                                                                : p.binding.buffer;
+            const VkDeviceSize arguments = clamped          ? p.indirect_clamp.offset
+                                           : counted_dispatch ? p.counted_dispatch.offset
+                                                              : p.binding.buffer_offset + ind->argument_offset;
+            const VkBuffer count_buffer = clamped ? p.indirect_clamp.count_buffer : p.source.buffer;
+            const VkDeviceSize count = clamped ? p.indirect_clamp.count_offset : p.source.buffer_offset + ind->count_offset;
+            const std::uint32_t records = clamped ? p.indirect_clamp.records : ind->max_count;
+            const std::uint32_t stride = clamped          ? p.indirect_clamp.stride
+                                         : counted_dispatch ? std::uint32_t(sizeof(VkDispatchIndirectCommand))
+                                                            : ind->stride;
             if (ind->count_buffer && ind->kind != IndirectKind::dispatch) {
-                const VkDeviceSize count = p.source.buffer_offset + ind->count_offset;
+                const detail::HangScope hang_scope(
+                    vk, command_buffer,
+                    ind->kind == IndirectKind::draw_indexed ? "execute_indirect_draw_indexed" : "execute_indirect_draw",
+                    "", detail::diag_handle_u64(indirect_buffer), records, stride, 1u);
                 if (ind->kind == IndirectKind::draw) {
-                    vk.draw_indirect_count(command_buffer, p.binding.buffer, arguments, p.source.buffer,
-                                           count, ind->max_count, ind->stride);
+                    vk.draw_indirect_count(command_buffer, indirect_buffer, arguments, count_buffer, count, records,
+                                           stride);
                 } else if (ind->kind == IndirectKind::draw_indexed) {
-                    vk.draw_indexed_indirect_count(command_buffer, p.binding.buffer, arguments,
-                                                   p.source.buffer, count, ind->max_count, ind->stride);
+                    vk.draw_indexed_indirect_count(command_buffer, indirect_buffer, arguments, count_buffer, count,
+                                                   records, stride);
                 }
             } else {
                 if (ind->kind == IndirectKind::draw) {
-                    vk.draw_indirect(command_buffer, p.binding.buffer, arguments, ind->max_count, ind->stride);
+                    const detail::HangScope hang_scope(vk, command_buffer, "execute_indirect_draw", "",
+                                                       detail::diag_handle_u64(indirect_buffer), records, stride, 0u);
+                    vk.draw_indirect(command_buffer, indirect_buffer, arguments, records, stride);
                 } else if (ind->kind == IndirectKind::draw_indexed) {
-                    vk.draw_indexed_indirect(command_buffer, p.binding.buffer, arguments, ind->max_count, ind->stride);
+                    const detail::HangScope hang_scope(vk, command_buffer, "execute_indirect_draw_indexed", "",
+                                                       detail::diag_handle_u64(indirect_buffer), records, stride, 0u);
+                    vk.draw_indexed_indirect(command_buffer, indirect_buffer, arguments, records, stride);
                 } else if (ind->kind == IndirectKind::dispatch) {
-                    if (ind->count_buffer) {
+                    if (counted_dispatch) {
                         // No D3D12 query must count this internal compute pass as an application dispatch.
                         end_statistics();
+                        if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
                         vk.emit_counted_dispatch(command_buffer, p.counted_dispatch);
+                        if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
                         begin_statistics();
                     }
                     const detail::HangScope hang_scope(vk, command_buffer, "dispatch_indirect",
                                                        p.pipeline.diag_name.c_str(),
                                                        detail::diag_handle_u64(p.pipeline.pipeline),
-                                                       ind->max_count, ind->stride,
-                                                       ind->count_buffer ? 1u : 0u);
+                                                       records, stride, ind->count_buffer ? 1u : 0u, 0,
+                                                       ind->user_data.data(), std::uint32_t(ind->user_data.size()));
                     if (ind->pipeline) {
                         ShaderUserData data{};
                         std::copy(ind->user_data.begin(), ind->user_data.end(), data.s);
@@ -4302,24 +4425,36 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                         vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(data),
                                           &data);
                     }
-                    for (std::uint32_t k = 0; k < ind->max_count; ++k) {
-                        vk.dispatch_indirect(command_buffer,
-                            ind->count_buffer ? p.counted_dispatch.indirect : p.binding.buffer,
-                            (ind->count_buffer ? p.counted_dispatch.offset + VkDeviceSize(k) * 12
-                                               : arguments + VkDeviceSize(k) * ind->stride));
+                    for (std::uint32_t k = 0; k < records; ++k) {
+                        vk.dispatch_indirect(command_buffer, indirect_buffer, arguments + VkDeviceSize(k) * stride);
                     }
                 }
             }
         } else if (const auto* xdxr_build = std::get_if<BuildAccelerationStructure>(&command);
                    xdxr_build && vk.xdxr_record) {
+            const detail::HangScope hang_scope(
+                vk, command_buffer, xdxr_build->is_tlas ? "build_tlas_xdxr" : "build_blas_xdxr", "",
+                xdxr_build->dst_va,
+                xdxr_build->is_tlas ? xdxr_build->instance_count : std::uint32_t(xdxr_build->triangles.size()),
+                xdxr_build->update ? 1u : 0u, std::uint32_t(xdxr_build->build_flags), 0);
             vk.xdxr_record(command_buffer, *xdxr_build);
         } else if (const auto* copy = std::get_if<CopyAccelerationStructure>(&command)) {
+            const detail::HangScope hang_scope(vk, command_buffer, "copy_accel_struct", "", copy->dst_va,
+                                               std::uint32_t(copy->src_va), std::uint32_t(copy->src_va >> 32),
+                                               std::uint32_t(p.xdxr_bytes), std::uint32_t(p.xdxr_bytes >> 32));
             vk.xdxr_copy(command_buffer, copy->src_va, copy->dst_va, p.xdxr_bytes);
         } else if (const auto* postbuild = std::get_if<AccelerationStructurePostbuild>(&command);
                    postbuild && !p.skip) {
+            const detail::HangScope hang_scope(vk, command_buffer, "accel_postbuild", "", postbuild->dest_va,
+                                               std::uint32_t(postbuild->sources.size()), 0, 0, 0);
             for (std::size_t s = 0; s < postbuild->sources.size(); ++s)
                 vk.xdxr_postbuild(command_buffer, postbuild->sources[s], postbuild->dest_va + 8 * s);
         } else if (const auto* build = std::get_if<BuildAccelerationStructure>(&command)) {
+            const detail::HangScope hang_scope(
+                vk, command_buffer, build->is_tlas ? "build_tlas_khr" : "build_blas_khr", "",
+                build->dst_va ? build->dst_va : detail::diag_handle_u64(p.accel_dst),
+                build->is_tlas ? build->instance_count : std::uint32_t(build->triangles.size()),
+                build->update ? 1u : 0u, std::uint32_t(build->build_flags), 0);
             // The build's addresses are console VAs into the GPU address arena (heap_base is its device address).
             // A null VA (no index buffer, no transform) stays null: heap_base + 0 would name the arena's zero page.
             const VkDeviceSize heap_base = vk.heap_base;
@@ -4376,7 +4511,8 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
         } else if (const auto* dispatch = std::get_if<Dispatch>(&command)) {
             const detail::HangScope hang_scope(vk, command_buffer, "dispatch", p.pipeline.diag_name.c_str(),
                                                detail::diag_handle_u64(p.pipeline.pipeline),
-                                               dispatch->x, dispatch->y, dispatch->z);
+                                               dispatch->x, dispatch->y, dispatch->z, 0,
+                                               dispatch->user_data.data(), std::uint32_t(dispatch->user_data.size()));
             ShaderUserData data{};
             std::copy(dispatch->user_data.begin(), dispatch->user_data.end(), data.s);
             data.heap_base = vk.heap_base;
@@ -4420,8 +4556,12 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             } else if (draw->indexed) {
                 draw_op = "draw_indexed";
             }
+            const auto& diag_ud = (draw->mesh && graphics.mesh_compute && draw->split_mesh_user_data)
+                                      ? draw->mesh_user_data
+                                      : draw->user_data;
             const detail::HangScope hang_scope(vk, command_buffer, draw_op, shader_name,
-                                               detail::diag_handle_u64(d.pipeline), a, b, c, dv);
+                                               detail::diag_handle_u64(d.pipeline), a, b, c, dv,
+                                               diag_ud.data(), std::uint32_t(diag_ud.size()));
             const bool indirect_mesh_compute =
                 draw->mesh && graphics.mesh_compute && draw->indirect && p.indirect_mesh.prepared;
             if (draw->mesh && graphics.mesh_compute && !draw->indirect) {
@@ -4455,6 +4595,8 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                                        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);
             }
             if (indirect_mesh_compute) {
+                end_statistics();
+                if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
                 detail::memory_barrier(
                     vk, command_buffer,
                     VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
@@ -4466,6 +4608,14 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                        VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
                                        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
+                begin_statistics();
+            } else if (p.indirect_clamp.buffer != VK_NULL_HANDLE) {
+                end_statistics();
+                if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
+                vk.emit_indirect_clamp(command_buffer, p.indirect_clamp);
+                if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
+                begin_statistics();
             }
             constexpr VkAccessFlags color_access =
                 VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -4612,20 +4762,27 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
 
             begin_and_bind_graphics();
             if (const auto& ind = draw->indirect) {
-                const VkDeviceSize args = p.binding.buffer_offset + ind->argument_offset;
-                const VkDeviceSize count = p.source.buffer_offset + ind->count_offset;
+                const bool clamped = p.indirect_clamp.buffer != VK_NULL_HANDLE;
+                const VkBuffer arguments_buffer = clamped ? p.indirect_clamp.buffer : p.binding.buffer;
+                const VkDeviceSize args = clamped ? p.indirect_clamp.offset
+                                                  : (p.binding.buffer_offset + ind->argument_offset);
+                const VkBuffer count_buffer = clamped ? p.indirect_clamp.count_buffer : p.source.buffer;
+                const VkDeviceSize count = clamped ? p.indirect_clamp.count_offset
+                                                   : (p.source.buffer_offset + ind->count_offset);
+                const std::uint32_t records = clamped ? p.indirect_clamp.records : ind->max_count;
+                const std::uint32_t stride = clamped ? p.indirect_clamp.stride : ind->stride;
                 if (draw->indexed) {
                     vk.bind_index_buffer(command_buffer, d.index_buffer, d.index_offset, d.index_type);
                     if (ind->count_buffer)
-                        vk.draw_indexed_indirect_count(command_buffer, p.binding.buffer, args, p.source.buffer,
-                                                       count, ind->max_count, ind->stride);
+                        vk.draw_indexed_indirect_count(command_buffer, arguments_buffer, args, count_buffer,
+                                                       count, records, stride);
                     else
-                        vk.draw_indexed_indirect(command_buffer, p.binding.buffer, args, ind->max_count, ind->stride);
+                        vk.draw_indexed_indirect(command_buffer, arguments_buffer, args, records, stride);
                 } else if (ind->count_buffer) {
-                    vk.draw_indirect_count(command_buffer, p.binding.buffer, args, p.source.buffer,
-                                           count, ind->max_count, ind->stride);
+                    vk.draw_indirect_count(command_buffer, arguments_buffer, args, count_buffer,
+                                           count, records, stride);
                 } else {
-                    vk.draw_indirect(command_buffer, p.binding.buffer, args, ind->max_count, ind->stride);
+                    vk.draw_indirect(command_buffer, arguments_buffer, args, records, stride);
                 }
             } else if (draw->mesh) {
                 if (graphics.mesh_compute)

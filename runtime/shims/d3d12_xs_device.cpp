@@ -224,6 +224,7 @@ DescriptorHeapBackingAlloc g_heap_alloc = nullptr;
 DescriptorHeapBackingFree g_heap_free = nullptr;
 bool g_heap_alloc_explicit = false;
 std::atomic<DescriptorHeapMirrorHook> g_heap_mirror_hook{nullptr};
+std::atomic<DescriptorHeapSyncHook> g_heap_sync_hook{nullptr};
 
 // True when [start, start + size) is committed memory that can be read. A PC driver's CPU descriptor handle may be
 // an opaque value rather than an address; the D3D12 layer's handles are addresses into its heap's storage.
@@ -333,6 +334,53 @@ void mirror_title_descriptors(const DeviceProxy* device, SIZE_T title_ptr, UINT 
                     reinterpret_cast<const void*>(it->real_start + (title_ptr - it->custom_start)),
                     wanted < room ? wanted : room);
         return;
+    }
+}
+
+// Brings the real backing of custom-allocated descriptor source ranges up to date with direct title CPU writes
+// before CopyDescriptors/CopyDescriptorsSimple reads them. Must run without descriptor_range_mutex held during sync.
+void sync_custom_descriptor_sources(const DeviceProxy* device, UINT num_src,
+                                    const D3D12_CPU_DESCRIPTOR_HANDLE* src_starts, const UINT* src_sizes) {
+    if (!src_starts || num_src == 0 || g_custom_range_count.load(std::memory_order_acquire) == 0) return;
+    struct PendingCopy {
+        SIZE_T custom_src;
+        SIZE_T real_src;
+        SIZE_T bytes;
+    };
+    std::vector<PendingCopy> staging_copies;
+    bool need_shadow_sync = false;
+    {
+        std::lock_guard lock(descriptor_range_mutex());
+        const auto& ranges = descriptor_ranges();
+        for (UINT i = 0; i < num_src; ++i) {
+            const SIZE_T ptr = src_starts[i].ptr;
+            const UINT count = src_sizes ? src_sizes[i] : 1u;
+            if (!ptr || !count) continue;
+            for (auto it = ranges.rbegin(); it != ranges.rend(); ++it) {
+                if (device && it->device != device) continue;
+                if (ptr < it->custom_start || ptr >= it->custom_end) continue;
+                if (!it->mirror) break;
+                if (it->shader_visible) {
+                    need_shadow_sync = true;
+                } else if (it->stride) {
+                    const SIZE_T room = it->custom_end - ptr;
+                    const SIZE_T max_count = room / it->stride;
+                    const SIZE_T copy_bytes =
+                        (static_cast<SIZE_T>(count) <= max_count ? static_cast<SIZE_T>(count) * it->stride : room);
+                    if (copy_bytes)
+                        staging_copies.push_back({ptr, it->real_start + (ptr - it->custom_start), copy_bytes});
+                }
+                break;
+            }
+        }
+    }
+    for (const PendingCopy& c : staging_copies) {
+        if (readable_memory(c.custom_src, c.bytes)) {
+            std::memcpy(reinterpret_cast<void*>(c.real_src), reinterpret_cast<const void*>(c.custom_src), c.bytes);
+        }
+    }
+    if (need_shadow_sync) {
+        if (auto hook = g_heap_sync_hook.load(std::memory_order_acquire)) hook();
     }
 }
 
@@ -3308,6 +3356,7 @@ void proxy_copy_descriptors(DeviceProxy* self, UINT num_dest, const D3D12_CPU_DE
     } catch (const std::bad_alloc&) {
         return;
     }
+    sync_custom_descriptor_sources(self, num_src, src_starts, src_sizes);
     self->real->CopyDescriptors(num_dest, dest_out, dest_sizes, num_src, src_out, src_sizes, type);
     // A null size array means ranges of one descriptor each, as on the PC.
     if (dest_starts)
@@ -3318,6 +3367,7 @@ void proxy_copy_descriptors(DeviceProxy* self, UINT num_dest, const D3D12_CPU_DE
 void proxy_copy_descriptors_simple(DeviceProxy* self, UINT num_descriptors, D3D12_CPU_DESCRIPTOR_HANDLE dest_start,
                                    D3D12_CPU_DESCRIPTOR_HANDLE src_start, D3D12_DESCRIPTOR_HEAP_TYPE type) {
     note_slot(24);
+    sync_custom_descriptor_sources(self, 1, &src_start, &num_descriptors);
     self->real->CopyDescriptorsSimple(num_descriptors, translate_cpu_handle(self, dest_start),
                                       translate_cpu_handle(self, src_start), type);
     mirror_title_descriptors(self, dest_start.ptr, num_descriptors);
@@ -4989,6 +5039,10 @@ void reset_device_proxy_stats() {
 
 void set_descriptor_heap_mirror_hook(DescriptorHeapMirrorHook hook) {
     g_heap_mirror_hook.store(hook, std::memory_order_release);
+}
+
+void set_descriptor_heap_sync_hook(DescriptorHeapSyncHook hook) {
+    g_heap_sync_hook.store(hook, std::memory_order_release);
 }
 
 }  // namespace rt::d3d12_xs
